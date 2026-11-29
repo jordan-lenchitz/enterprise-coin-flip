@@ -39,11 +39,21 @@ CREATE TABLE IF NOT EXISTS api_keys (
 CREATE TABLE IF NOT EXISTS ledger (
     id SERIAL PRIMARY KEY,
     account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
-    environment VARCHAR(50) NOT NULL, -- 'Simulator' or 'IonQ QPU'
+    environment VARCHAR(100) NOT NULL, -- 'Simulator' or 'IonQ QPU'
     cost DECIMAL(10, 4) NOT NULL,
     result VARCHAR(10) NOT NULL,
+    prev_hash VARCHAR(64),
+    entry_hash VARCHAR(64),
+    client_nonce VARCHAR(128),
+    receipt_kid VARCHAR(128),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE ledger ALTER COLUMN environment TYPE VARCHAR(100);
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS prev_hash VARCHAR(64);
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS entry_hash VARCHAR(64);
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS client_nonce VARCHAR(128);
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS receipt_kid VARCHAR(128);
 
 CREATE TABLE IF NOT EXISTS iam_audit_log (
     id SERIAL PRIMARY KEY,
@@ -52,8 +62,13 @@ CREATE TABLE IF NOT EXISTS iam_audit_log (
     event_type VARCHAR(100) NOT NULL, -- e.g., 'SCIM_JOINER', 'SCIM_MOVER', 'SCIM_LEAVER', 'OIG_CERTIFICATION', 'ABAC_DENY'
     lifecycle_stage VARCHAR(50) NOT NULL, -- 'JOINER', 'MOVER', 'LEAVER', 'GOVERNANCE', 'AUTHZ'
     details TEXT NOT NULL,
+    prev_hash VARCHAR(64),
+    entry_hash VARCHAR(64),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE iam_audit_log ADD COLUMN IF NOT EXISTS prev_hash VARCHAR(64);
+ALTER TABLE iam_audit_log ADD COLUMN IF NOT EXISTS entry_hash VARCHAR(64);
 
 CREATE INDEX IF NOT EXISTS idx_accounts_email ON accounts (email);
 CREATE INDEX IF NOT EXISTS idx_accounts_external_id ON accounts (external_id);

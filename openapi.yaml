@@ -21,10 +21,24 @@ paths:
   /flip:
     post:
       summary: flip a quantum coin
-      description: authenticated endpoint that collapses the wave function of a single qubit using a physical hadamard gate or falls back to local simulation when no ionq api token is provided.
+      description: authenticated endpoint that collapses the wave function of a single qubit using a physical hadamard gate or falls back to local simulation when no ionq api token is provided, anchors the result into the SHA-256 hash-chained ledger, and returns a cryptographically signed JWS receipt.
       security:
         - bearerAuth: []
         - basicAuth: []
+      parameters:
+        - name: X-Client-Nonce
+          in: header
+          required: false
+          description: optional client-supplied nonce (<= 128 chars) bound into the ledger hash chain and receipt commitment_hash for provably fair commit-reveal audits.
+          schema:
+            type: string
+        - name: X-Receipt-Alg
+          in: header
+          required: false
+          description: asymmetric signing algorithm for the flip receipt ('EdDSA' [default] or 'RS256').
+          schema:
+            type: string
+            enum: [EdDSA, RS256]
       responses:
         '200':
           description: successful wave function collapse
@@ -133,11 +147,60 @@ paths:
                     example: unreachable
   /oauth2/token:
     post:
-      summary: issue demo OIDC access token
-      description: issues a signed OIDC Bearer JWT for Okta Workforce ('executive', 'analyst', 'scim_admin') or Auth0 B2B CIAM ('b2b_partner') personas.
+      summary: issue demo asymmetric OIDC access token
+      description: issues an asymmetrically signed OIDC Bearer JWT ('EdDSA' [default] or 'RS256') verifiable via /.well-known/jwks.json for Okta Workforce ('executive', 'analyst', 'scim_admin') or Auth0 B2B CIAM ('b2b_partner') personas.
       responses:
         '200':
-          description: signed OIDC Bearer token and claims
+          description: signed asymmetric OIDC Bearer token and claims
+        '400':
+          description: unsupported signing algorithm requested (only EdDSA and RS256 are supported)
+  /.well-known/openid-configuration:
+    get:
+      summary: OIDC discovery metadata
+      description: returns supported issuers, token endpoint, public JWKS URI, and asymmetric signing algorithms (EdDSA, RS256).
+      responses:
+        '200':
+          description: OpenID Connect discovery document
+  /.well-known/jwks.json:
+    get:
+      summary: public JSON Web Key Set (JWKS)
+      description: publishes RFC 7517 / RFC 8037 public-only keys for Ed25519 (OKP / EdDSA) and RSA-2048 (RSA / RS256) signature verification. Never exposes private key material.
+      responses:
+        '200':
+          description: public JWKS document
+  /ledger/verify:
+    get:
+      summary: verify cryptographic hash-chain integrity of ledger and audit log
+      description: walks both ledger and iam_audit_log rows in PostgreSQL, recomputing every SHA-256 chain link to detect tampering or unauthorized mutations under SOX §404 / SOC 2.
+      responses:
+        '200':
+          description: both chains cryptographically verified
+        '409':
+          description: tamper detected in ledger or iam_audit_log hash chain
+  /verify-receipt:
+    post:
+      summary: verify a signed quantum flip receipt
+      description: publicly verifies the asymmetric JWS signature (EdDSA or RS256) and commit-reveal commitment of a flip receipt and cross-checks its SHA-256 anchor in PostgreSQL.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [receipt]
+              properties:
+                receipt:
+                  type: string
+                check_ledger:
+                  type: boolean
+                  default: true
+      responses:
+        '200':
+          description: receipt signature and ledger anchor verified
+        '400':
+          description: invalid, forged, or malformed receipt signature
+        '409':
+          description: receipt signature valid but PostgreSQL ledger row is missing or tampered
   /scim/v2/Users:
     get:
       summary: list SCIM 2.0 users
@@ -233,6 +296,36 @@ components:
           enum: [0, 1]
         metadata:
           $ref: '#/components/schemas/Metadata'
+        receipt:
+          $ref: '#/components/schemas/FlipReceipt'
+    FlipReceipt:
+      type: object
+      required:
+        - token
+        - alg
+        - kid
+        - ledger_id
+        - prev_hash
+        - entry_hash
+      properties:
+        token:
+          type: string
+          description: compact JWS ('typ=quantum-flip-receipt+jwt') signed with EdDSA or RS256
+        alg:
+          type: string
+          enum: [EdDSA, RS256]
+        kid:
+          type: string
+        ledger_id:
+          type: integer
+        prev_hash:
+          type: string
+        entry_hash:
+          type: string
+        client_nonce:
+          type: string
+        commitment_hash:
+          type: string
     Metadata:
       type: object
       required:

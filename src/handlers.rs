@@ -11,7 +11,10 @@ use tracing::{info, warn, error, instrument};
 
 use crate::crypto::calculate_sha257sum;
 use crate::iam::{self, AuthError};
+use crate::keys::{KeyRing, SigningAlg};
+use crate::ledger;
 use crate::quantum_simulator;
+use crate::receipts::{self, FlipReceipt};
 
 const ENV_SIMULATOR: &str = "Pure-Rust Fallback State Vector Simulator";
 const ENV_IONQ_QPU: &str = "IonQ Aria Physical QPU ($12.42 Flat Fee)";
@@ -152,6 +155,8 @@ pub struct FlipResponse {
     pub result: String,
     pub quantum_bit: u8,
     pub metadata: Metadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<FlipReceipt>,
 }
 
 fn render_ui_html(ionq_configured: bool) -> String {
@@ -392,6 +397,40 @@ pub async fn flip_coin(req: HttpRequest, pool: web::Data<sqlx::PgPool>) -> impl 
         .await;
     }
 
+    let client_nonce = match req
+        .headers()
+        .get("X-Client-Nonce")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(n) if n.len() > 128 => {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "detail": "X-Client-Nonce must be at most 128 characters"
+            }));
+        }
+        Some(n) => Some(n.to_string()),
+        None => None,
+    };
+
+    let receipt_alg = match req
+        .headers()
+        .get("X-Receipt-Alg")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match SigningAlg::parse(raw) {
+            Ok(a) => a,
+            Err(msg) => {
+                return HttpResponse::BadRequest().json(serde_json::json!({
+                    "detail": msg
+                }));
+            }
+        },
+        None => SigningAlg::EdDsa,
+    };
+
     info!(
         "Flip request authorized for principal='{}' via {} (tier='{}')",
         principal.username, principal.auth_method, policy.policy_tier
@@ -407,15 +446,42 @@ pub async fn flip_coin(req: HttpRequest, pool: web::Data<sqlx::PgPool>) -> impl 
     } else {
         0.0
     };
-    let _ = sqlx::query(
-        "INSERT INTO ledger (account_id, environment, cost, result) VALUES ($1, $2, $3, $4)",
+    let receipt_kid = KeyRing::global().kid_for(receipt_alg);
+    let receipt = match ledger::append_ledger_entry(
+        pool.get_ref(),
+        principal.account_id,
+        environment,
+        flip_cost,
+        outcome,
+        client_nonce.as_deref(),
+        Some(receipt_kid),
     )
-    .bind(principal.account_id)
-    .bind(environment)
-    .bind(flip_cost)
-    .bind(outcome)
-    .execute(pool.get_ref())
-    .await;
+    .await
+    {
+        Ok(anchor) => match receipts::issue_flip_receipt(
+            receipt_alg,
+            anchor.id,
+            &principal.username,
+            outcome,
+            result_bit,
+            environment,
+            &anchor.cost_canonical,
+            &policy.policy_tier,
+            &anchor.prev_hash,
+            &anchor.entry_hash,
+            client_nonce.as_deref(),
+        ) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                error!("Failed to sign flip receipt: {}", e);
+                None
+            }
+        },
+        Err(e) => {
+            error!("Failed to append hash-chained ledger entry: {}", e);
+            None
+        }
+    };
 
     HttpResponse::Ok().json(FlipResponse {
         status: "success".to_string(),
@@ -430,6 +496,7 @@ pub async fn flip_coin(req: HttpRequest, pool: web::Data<sqlx::PgPool>) -> impl 
             idp_issuer: Some(principal.issuer),
             policy_tier: Some(policy.policy_tier),
         },
+        receipt,
     })
 }
 
@@ -492,6 +559,14 @@ pub async fn flip_coin_batch(
             "effective_max_batch": policy.effective_max_batch
         }));
     }
+
+    let client_nonce = http_req
+        .headers()
+        .get("X-Client-Nonce")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(|s| s.to_string());
 
     let account_id = principal.account_id;
     let webhook_url = principal.webhook_url.clone();
@@ -572,16 +647,24 @@ pub async fn flip_coin_batch(
             .map(|&r| if r == 1 { "HEADS" } else { "TAILS" })
             .collect();
 
-        let _ = sqlx::query(
-            "INSERT INTO ledger (account_id, environment, cost, result) \
-             SELECT $1, $2, $3, outcome FROM UNNEST($4::text[]) AS outcome",
+        let receipt_kid = KeyRing::global().kid_for(SigningAlg::EdDsa);
+        let batch_head_hash = match ledger::append_ledger_batch(
+            &pool_clone,
+            account_id,
+            environment,
+            cost_per_shot,
+            &outcomes,
+            client_nonce.as_deref(),
+            Some(receipt_kid),
         )
-        .bind(account_id)
-        .bind(environment)
-        .bind(cost_per_shot)
-        .bind(&outcomes)
-        .execute(&pool_clone)
-        .await;
+        .await
+        {
+            Ok(head) => Some(head),
+            Err(e) => {
+                error!("Failed to append hash-chained batch ledger entries: {}", e);
+                None
+            }
+        };
 
         if !webhook_url.is_empty() {
             info!("Firing webhook to {}", webhook_url);
@@ -590,7 +673,8 @@ pub async fn flip_coin_batch(
                 "batch_size": count,
                 "results": outcomes,
                 "raw_bits": results,
-                "environment": environment
+                "environment": environment,
+                "ledger_head_hash": batch_head_hash
             });
             let _ = http_client().post(&webhook_url).json(&payload).send().await;
         }

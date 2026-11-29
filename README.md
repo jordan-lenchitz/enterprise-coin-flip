@@ -8,7 +8,8 @@ microservice that flips a coin using actual quantum math (via IonQ Aria) or loca
 
 ### features
 - **real quantum circuits** powered by IonQ iff you want to go 100% quantum
-- **enterprise security** backed by federated OIDC (Okta Workforce + Auth0 B2B) or the 35-round [`sha257sum`](https://sha257sum.website) break-glass algorithm
+- **enterprise security** backed by asymmetric federated OIDC (`EdDSA` / Ed25519 + `RS256` with public RFC 7517/8037 JWKS at `/.well-known/jwks.json`, Okta Workforce + Auth0 B2B) or the 35-round [`sha257sum`](https://sha257sum.website) break-glass algorithm
+- **tamper-evident audit ledger & signed receipts** with SHA-256 hash-chained `ledger` & `iam_audit_log` tables (`GET /ledger/verify`), signed `EdDSA`/`RS256` flip receipts (`POST /verify-receipt`), and optional commit-reveal nonces (`X-Client-Nonce`)
 - **scim 2.0 & governance** for workday joiner/mover/leaver provisioning, cost-center chargebacks on $12.42 flips, and quarterly access reviews (see [`docs/IAM_ARCHITECTURE.md`](docs/IAM_ARCHITECTURE.md))
 - **cloud-native** and fully ready for google cloud run deployment iff you chose
 - **restful api** interface with the usual openAPI docs

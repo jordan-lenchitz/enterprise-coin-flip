@@ -1,0 +1,464 @@
+use actix_web::{get, web, HttpResponse, Responder};
+use lazy_static::lazy_static;
+use prometheus::{register_int_counter_vec, IntCounterVec};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use sqlx::Row;
+use tracing::{instrument, warn};
+
+pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+lazy_static! {
+    pub static ref LEDGER_INTEGRITY_CHECKS: IntCounterVec = register_int_counter_vec!(
+        "ledger_integrity_checks_total",
+        "Total cryptographic hash-chain integrity verifications by chain and outcome",
+        &["chain", "outcome"]
+    )
+    .unwrap();
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LedgerEntryAnchor {
+    pub id: i32,
+    pub prev_hash: String,
+    pub entry_hash: String,
+    pub cost_canonical: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TamperedEntry {
+    pub id: i32,
+    pub reason: String,
+    pub expected_prev_hash: String,
+    pub stored_prev_hash: String,
+    pub expected_entry_hash: String,
+    pub stored_entry_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChainVerificationSummary {
+    pub valid: bool,
+    pub verified_rows: usize,
+    pub legacy_unhashed_rows: usize,
+    pub head_hash: String,
+    pub tampered_entries: Vec<TamperedEntry>,
+}
+
+#[inline]
+pub fn format_cost_canonical(cost: f64) -> String {
+    format!("{:.4}", cost)
+}
+
+/// Computes the deterministic SHA-256 hash-chain digest for a `ledger` row.
+pub fn compute_ledger_entry_hash(
+    prev_hash: &str,
+    account_id: Option<i32>,
+    environment: &str,
+    cost_canonical: &str,
+    result: &str,
+    client_nonce: Option<&str>,
+) -> String {
+    let canonical = serde_json::to_vec(&(
+        "ledger-v1",
+        prev_hash,
+        account_id,
+        environment,
+        cost_canonical,
+        result,
+        client_nonce,
+    ))
+    .expect("canonical ledger tuple serialization failed");
+    hex::encode(Sha256::digest(&canonical))
+}
+
+/// Computes the deterministic SHA-256 hash-chain digest for an `iam_audit_log` row.
+pub fn compute_audit_entry_hash(
+    prev_hash: &str,
+    account_id: Option<i32>,
+    actor: &str,
+    event_type: &str,
+    lifecycle_stage: &str,
+    details: &str,
+) -> String {
+    let canonical = serde_json::to_vec(&(
+        "iam-audit-v1",
+        prev_hash,
+        account_id,
+        actor,
+        event_type,
+        lifecycle_stage,
+        details,
+    ))
+    .expect("canonical audit tuple serialization failed");
+    hex::encode(Sha256::digest(&canonical))
+}
+
+/// Computes the commit-reveal attestation digest binding a caller's nonce to the collapsed outcome.
+pub fn compute_commitment_hash(entry_hash: &str, client_nonce: &str, result: &str) -> String {
+    let canonical = serde_json::to_vec(&("commit-reveal-v1", entry_hash, client_nonce, result))
+        .expect("canonical commitment tuple serialization failed");
+    hex::encode(Sha256::digest(&canonical))
+}
+
+/// Appends a single tamper-evident hash-chained row to `ledger` inside an advisory-locked transaction.
+pub async fn append_ledger_entry(
+    pool: &sqlx::PgPool,
+    account_id: i32,
+    environment: &str,
+    cost: f64,
+    result: &str,
+    client_nonce: Option<&str>,
+    receipt_kid: Option<&str>,
+) -> Result<LedgerEntryAnchor, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('enterprise_coin_flip_ledger_chain'))")
+        .execute(&mut *tx)
+        .await?;
+
+    let prev_hash: String = sqlx::query_scalar(
+        "SELECT entry_hash FROM ledger WHERE entry_hash IS NOT NULL ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or_else(|| GENESIS_HASH.to_string());
+
+    let cost_canonical = format_cost_canonical(cost);
+    let entry_hash = compute_ledger_entry_hash(
+        &prev_hash,
+        Some(account_id),
+        environment,
+        &cost_canonical,
+        result,
+        client_nonce,
+    );
+
+    let id: i32 = sqlx::query_scalar(
+        "INSERT INTO ledger (account_id, environment, cost, result, prev_hash, entry_hash, client_nonce, receipt_kid) \
+         VALUES ($1, $2, $3::NUMERIC(10, 4), $4, $5, $6, $7, $8) RETURNING id",
+    )
+    .bind(account_id)
+    .bind(environment)
+    .bind(&cost_canonical)
+    .bind(result)
+    .bind(&prev_hash)
+    .bind(&entry_hash)
+    .bind(client_nonce)
+    .bind(receipt_kid)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(LedgerEntryAnchor {
+        id,
+        prev_hash,
+        entry_hash,
+        cost_canonical,
+    })
+}
+
+/// Appends an entire batch of outcomes as a contiguous hash chain in a single bulk `UNNEST` insert.
+pub async fn append_ledger_batch(
+    pool: &sqlx::PgPool,
+    account_id: i32,
+    environment: &str,
+    cost_per_shot: f64,
+    outcomes: &[&str],
+    client_nonce: Option<&str>,
+    receipt_kid: Option<&str>,
+) -> Result<String, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('enterprise_coin_flip_ledger_chain'))")
+        .execute(&mut *tx)
+        .await?;
+
+    let mut running_prev: String = sqlx::query_scalar(
+        "SELECT entry_hash FROM ledger WHERE entry_hash IS NOT NULL ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or_else(|| GENESIS_HASH.to_string());
+
+    let cost_canonical = format_cost_canonical(cost_per_shot);
+    let mut prev_hashes = Vec::with_capacity(outcomes.len());
+    let mut entry_hashes = Vec::with_capacity(outcomes.len());
+
+    for &outcome in outcomes {
+        let next_hash = compute_ledger_entry_hash(
+            &running_prev,
+            Some(account_id),
+            environment,
+            &cost_canonical,
+            outcome,
+            client_nonce,
+        );
+        prev_hashes.push(running_prev);
+        entry_hashes.push(next_hash.clone());
+        running_prev = next_hash;
+    }
+
+    sqlx::query(
+        "INSERT INTO ledger (account_id, environment, cost, result, prev_hash, entry_hash, client_nonce, receipt_kid) \
+         SELECT $1, $2, $3::NUMERIC(10, 4), u.outcome, u.prev_h, u.entry_h, $7, $8 \
+         FROM UNNEST($4::text[], $5::text[], $6::text[]) AS u(outcome, prev_h, entry_h)",
+    )
+    .bind(account_id)
+    .bind(environment)
+    .bind(&cost_canonical)
+    .bind(outcomes)
+    .bind(&prev_hashes)
+    .bind(&entry_hashes)
+    .bind(client_nonce)
+    .bind(receipt_kid)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(running_prev)
+}
+
+/// Appends a tamper-evident hash-chained row to `iam_audit_log`.
+pub async fn append_audit_event(
+    pool: &sqlx::PgPool,
+    account_id: Option<i32>,
+    actor: &str,
+    event_type: &str,
+    lifecycle_stage: &str,
+    details: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('enterprise_coin_flip_audit_chain'))")
+        .execute(&mut *tx)
+        .await?;
+
+    let prev_hash: String = sqlx::query_scalar(
+        "SELECT entry_hash FROM iam_audit_log WHERE entry_hash IS NOT NULL ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or_else(|| GENESIS_HASH.to_string());
+
+    let entry_hash = compute_audit_entry_hash(
+        &prev_hash,
+        account_id,
+        actor,
+        event_type,
+        lifecycle_stage,
+        details,
+    );
+
+    sqlx::query(
+        "INSERT INTO iam_audit_log (account_id, actor, event_type, lifecycle_stage, details, prev_hash, entry_hash) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(account_id)
+    .bind(actor)
+    .bind(event_type)
+    .bind(lifecycle_stage)
+    .bind(details)
+    .bind(&prev_hash)
+    .bind(&entry_hash)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn verify_ledger_chain(pool: &sqlx::PgPool) -> Result<ChainVerificationSummary, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, account_id, environment, TO_CHAR(cost, 'FM999999990.0000') AS cost_canonical, \
+                result, prev_hash, entry_hash, client_nonce \
+         FROM ledger ORDER BY id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut expected_prev = GENESIS_HASH.to_string();
+    let mut verified_rows = 0usize;
+    let mut legacy_unhashed_rows = 0usize;
+    let mut tampered_entries = Vec::new();
+
+    for row in rows {
+        let id: i32 = row.try_get("id")?;
+        let stored_entry_hash: Option<String> = row.try_get("entry_hash")?;
+        let Some(stored_entry_hash) = stored_entry_hash else {
+            legacy_unhashed_rows += 1;
+            continue;
+        };
+
+        let stored_prev_hash: String = row.try_get::<Option<String>, _>("prev_hash")?.unwrap_or_default();
+        let account_id: Option<i32> = row.try_get("account_id")?;
+        let environment: String = row.try_get("environment")?;
+        let cost_canonical: String = row.try_get("cost_canonical")?;
+        let result: String = row.try_get("result")?;
+        let client_nonce: Option<String> = row.try_get("client_nonce")?;
+
+        let recomputed = compute_ledger_entry_hash(
+            &stored_prev_hash,
+            account_id,
+            &environment,
+            &cost_canonical,
+            &result,
+            client_nonce.as_deref(),
+        );
+
+        let prev_mismatch = stored_prev_hash != expected_prev;
+        let hash_mismatch = stored_entry_hash != recomputed;
+
+        if prev_mismatch || hash_mismatch {
+            let reason = match (prev_mismatch, hash_mismatch) {
+                (true, true) => "Broken chain link (prev_hash mismatch) AND row payload tampered (entry_hash mismatch)".to_string(),
+                (true, false) => "Broken chain link (prev_hash mismatch; prior row modified or deleted)".to_string(),
+                (false, true) => "Row payload tampered (stored entry_hash does not match recomputed SHA-256 digest)".to_string(),
+                (false, false) => unreachable!(),
+            };
+            tampered_entries.push(TamperedEntry {
+                id,
+                reason,
+                expected_prev_hash: expected_prev.clone(),
+                stored_prev_hash,
+                expected_entry_hash: recomputed,
+                stored_entry_hash: stored_entry_hash.clone(),
+            });
+        } else {
+            verified_rows += 1;
+        }
+
+        expected_prev = stored_entry_hash;
+    }
+
+    let valid = tampered_entries.is_empty();
+    LEDGER_INTEGRITY_CHECKS
+        .with_label_values(&["ledger", if valid { "verified" } else { "tampered" }])
+        .inc();
+
+    Ok(ChainVerificationSummary {
+        valid,
+        verified_rows,
+        legacy_unhashed_rows,
+        head_hash: expected_prev,
+        tampered_entries,
+    })
+}
+
+pub async fn verify_audit_chain(pool: &sqlx::PgPool) -> Result<ChainVerificationSummary, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, account_id, actor, event_type, lifecycle_stage, details, prev_hash, entry_hash \
+         FROM iam_audit_log ORDER BY id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut expected_prev = GENESIS_HASH.to_string();
+    let mut verified_rows = 0usize;
+    let mut legacy_unhashed_rows = 0usize;
+    let mut tampered_entries = Vec::new();
+
+    for row in rows {
+        let id: i32 = row.try_get("id")?;
+        let stored_entry_hash: Option<String> = row.try_get("entry_hash")?;
+        let Some(stored_entry_hash) = stored_entry_hash else {
+            legacy_unhashed_rows += 1;
+            continue;
+        };
+
+        let stored_prev_hash: String = row.try_get::<Option<String>, _>("prev_hash")?.unwrap_or_default();
+        let account_id: Option<i32> = row.try_get("account_id")?;
+        let actor: String = row.try_get("actor")?;
+        let event_type: String = row.try_get("event_type")?;
+        let lifecycle_stage: String = row.try_get("lifecycle_stage")?;
+        let details: String = row.try_get("details")?;
+
+        let recomputed = compute_audit_entry_hash(
+            &stored_prev_hash,
+            account_id,
+            &actor,
+            &event_type,
+            &lifecycle_stage,
+            &details,
+        );
+
+        let prev_mismatch = stored_prev_hash != expected_prev;
+        let hash_mismatch = stored_entry_hash != recomputed;
+
+        if prev_mismatch || hash_mismatch {
+            let reason = match (prev_mismatch, hash_mismatch) {
+                (true, true) => "Broken audit chain link AND payload tampered".to_string(),
+                (true, false) => "Broken audit chain link (prior audit row modified or deleted)".to_string(),
+                (false, true) => "Audit log payload tampered (entry_hash mismatch)".to_string(),
+                (false, false) => unreachable!(),
+            };
+            tampered_entries.push(TamperedEntry {
+                id,
+                reason,
+                expected_prev_hash: expected_prev.clone(),
+                stored_prev_hash,
+                expected_entry_hash: recomputed,
+                stored_entry_hash: stored_entry_hash.clone(),
+            });
+        } else {
+            verified_rows += 1;
+        }
+
+        expected_prev = stored_entry_hash;
+    }
+
+    let valid = tampered_entries.is_empty();
+    LEDGER_INTEGRITY_CHECKS
+        .with_label_values(&["iam_audit_log", if valid { "verified" } else { "tampered" }])
+        .inc();
+
+    Ok(ChainVerificationSummary {
+        valid,
+        verified_rows,
+        legacy_unhashed_rows,
+        head_hash: expected_prev,
+        tampered_entries,
+    })
+}
+
+/// Public cryptographic audit endpoint verifying both `ledger` and `iam_audit_log` hash chains.
+#[get("/ledger/verify")]
+#[instrument(skip(pool))]
+pub async fn verify_ledger_endpoint(pool: web::Data<sqlx::PgPool>) -> impl Responder {
+    let ledger_summary = match verify_ledger_chain(pool.get_ref()).await {
+        Ok(s) => s,
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "detail": format!("Failed to verify ledger chain: {}", e)
+            }));
+        }
+    };
+
+    let audit_summary = match verify_audit_chain(pool.get_ref()).await {
+        Ok(s) => s,
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "detail": format!("Failed to verify iam_audit_log chain: {}", e)
+            }));
+        }
+    };
+
+    let all_valid = ledger_summary.valid && audit_summary.valid;
+    if !all_valid {
+        warn!(
+            "SOX §404 TAMPER ALERT: ledger_tampered={}, audit_tampered={}",
+            ledger_summary.tampered_entries.len(),
+            audit_summary.tampered_entries.len()
+        );
+        return HttpResponse::Conflict().json(serde_json::json!({
+            "status": "TAMPER_DETECTED",
+            "compliance_standard": "SOX §404 / SOC 2 Cryptographic Ledger Integrity",
+            "ledger": ledger_summary,
+            "iam_audit_log": audit_summary
+        }));
+    }
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "status": "VERIFIED",
+        "compliance_standard": "SOX §404 / SOC 2 Cryptographic Ledger Integrity",
+        "ledger": ledger_summary,
+        "iam_audit_log": audit_summary
+    }))
+}

@@ -1,16 +1,19 @@
 use actix_web::{get, post, web, HttpRequest, HttpResponse, Responder};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::Engine as _;
 use lazy_static::lazy_static;
 use prometheus::{register_int_counter_vec, IntCounterVec};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::env;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
 use tracing::{info, instrument, warn};
 
 use crate::crypto::calculate_sha257sum;
+use crate::keys::{
+    verify_jws_with_jwks, JwkSet, KeyRing, SigningAlg, JWT_TYP_ACCESS_TOKEN, JWT_TYP_FLIP_RECEIPT,
+};
 
 lazy_static! {
     pub static ref IAM_AUTHN_TOTAL: IntCounterVec = register_int_counter_vec!(
@@ -119,177 +122,77 @@ pub struct PolicyEvaluation {
     pub effective_max_batch: usize,
 }
 
-fn jwt_signing_secret() -> &'static str {
-    static SECRET: OnceLock<String> = OnceLock::new();
-    SECRET.get_or_init(|| {
-        env::var("OIDC_JWT_SECRET")
-            .unwrap_or_else(|_| "enterprise-quantum-oidc-hmac-secret-2026".to_string())
-    })
-}
-
 fn custom_oidc_issuer() -> &'static str {
     static ISSUER: OnceLock<String> = OnceLock::new();
     ISSUER.get_or_init(|| env::var("OIDC_ISSUER_URI").unwrap_or_default())
 }
 
-fn precomputed_hmac_states() -> &'static (Sha256, Sha256) {
-    static STATES: OnceLock<(Sha256, Sha256)> = OnceLock::new();
-    STATES.get_or_init(|| {
-        const BLOCK_SIZE: usize = 64;
-        let key = jwt_signing_secret().as_bytes();
-        let mut key_block = [0u8; BLOCK_SIZE];
-        if key.len() > BLOCK_SIZE {
-            let digest = Sha256::digest(key);
-            key_block[..32].copy_from_slice(&digest);
-        } else {
-            key_block[..key.len()].copy_from_slice(key);
+fn remote_jwks_uri() -> &'static str {
+    static URI: OnceLock<String> = OnceLock::new();
+    URI.get_or_init(|| env::var("OIDC_JWKS_URI").unwrap_or_default())
+}
+
+struct CachedJwks {
+    jwks: JwkSet,
+    fetched_at: Instant,
+}
+
+fn remote_jwks_cache() -> &'static RwLock<Option<CachedJwks>> {
+    static CACHE: OnceLock<RwLock<Option<CachedJwks>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+async fn fetch_remote_jwks(uri: &str) -> Result<JwkSet, String> {
+    const TTL: Duration = Duration::from_secs(300);
+
+    {
+        let guard = remote_jwks_cache().read().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.fetched_at.elapsed() < TTL
+        {
+            return Ok(cached.jwks.clone());
         }
-
-        let mut ipad = [0x36u8; BLOCK_SIZE];
-        let mut opad = [0x5cu8; BLOCK_SIZE];
-        for i in 0..BLOCK_SIZE {
-            ipad[i] ^= key_block[i];
-            opad[i] ^= key_block[i];
-        }
-
-        let mut inner = Sha256::new();
-        inner.update(ipad);
-        let mut outer = Sha256::new();
-        outer.update(opad);
-        (inner, outer)
-    })
-}
-
-#[inline]
-fn hmac_sha256_secret(message: &[u8]) -> [u8; 32] {
-    let (inner_base, outer_base) = precomputed_hmac_states();
-    let mut inner = inner_base.clone();
-    inner.update(message);
-    let inner_hash = inner.finalize();
-
-    let mut outer = outer_base.clone();
-    outer.update(inner_hash);
-    let outer_hash = outer.finalize();
-
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer_hash);
-    out
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Failed to build JWKS HTTP client: {}", e))?;
+
+    let resp = client
+        .get(uri)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch remote JWKS from '{}': {}", uri, e))?;
+
+    let jwks: JwkSet = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse remote JWKS JSON: {}", e))?;
+
+    let mut guard = remote_jwks_cache().write().await;
+    *guard = Some(CachedJwks {
+        jwks: jwks.clone(),
+        fetched_at: Instant::now(),
+    });
+    Ok(jwks)
 }
 
-fn jwt_header_b64() -> &'static str {
-    static HEADER_B64: OnceLock<String> = OnceLock::new();
-    HEADER_B64.get_or_init(|| {
-        URL_SAFE_NO_PAD
-            .encode(br#"{"alg":"HS256","typ":"JWT","kid":"jordanlenchitz-iam-key-2026-01"}"#)
-    })
-}
-
-#[derive(Deserialize)]
-struct JwtHeader<'a> {
-    #[serde(default)]
-    alg: Option<&'a str>,
-}
-
+/// Mints an asymmetric OIDC access token signed with Ed25519 (`EdDSA`) by default.
 pub fn mint_jwt(claims: &OidcClaims) -> String {
-    let header_b64 = jwt_header_b64();
-    let claims_bytes = serde_json::to_vec(claims).unwrap();
-    let claims_b64 = URL_SAFE_NO_PAD.encode(&claims_bytes);
-
-    let mut token = String::with_capacity(header_b64.len() + 1 + claims_b64.len() + 1 + 43);
-    token.push_str(header_b64);
-    token.push('.');
-    token.push_str(&claims_b64);
-
-    let sig = hmac_sha256_secret(token.as_bytes());
-    let mut sig_b64_buf = [0u8; 44];
-    let sig_len = URL_SAFE_NO_PAD
-        .encode_slice(sig, &mut sig_b64_buf)
-        .expect("32-byte HMAC signature fits in 44 base64url bytes");
-
-    token.push('.');
-    token.push_str(
-        std::str::from_utf8(&sig_b64_buf[..sig_len]).expect("base64url is valid ASCII"),
-    );
-    token
+    mint_jwt_with_alg(claims, SigningAlg::EdDsa)
 }
 
-pub fn verify_jwt(token: &str) -> Result<OidcClaims, String> {
-    let (header_b64, payload_b64, sig_b64) = {
-        let mut parts = token.split('.');
-        match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(h), Some(p), Some(s), None) => (h, p, s),
-            _ => {
-                return Err("Malformed JWT: expected 3 dot-separated segments".to_string());
-            }
-        }
-    };
+/// Mints an asymmetric OIDC access token signed with the specified algorithm (`EdDSA` or `RS256`).
+pub fn mint_jwt_with_alg(claims: &OidcClaims, alg: SigningAlg) -> String {
+    let claims_bytes = serde_json::to_vec(claims).expect("OidcClaims serialization failed");
+    KeyRing::global()
+        .sign_jws(alg, JWT_TYP_ACCESS_TOKEN, &claims_bytes)
+        .expect("Asymmetric JWT signing failed")
+}
 
-    let mut header_stack = [0u8; 256];
-    let header_heap;
-    let header_bytes: &[u8] = if header_b64.len() <= 340 {
-        let n = URL_SAFE_NO_PAD
-            .decode_slice(header_b64, &mut header_stack)
-            .map_err(|_| "Malformed JWT header base64url".to_string())?;
-        &header_stack[..n]
-    } else {
-        header_heap = URL_SAFE_NO_PAD
-            .decode(header_b64)
-            .map_err(|_| "Malformed JWT header base64url".to_string())?;
-        &header_heap
-    };
-
-    let header: JwtHeader<'_> = serde_json::from_slice(header_bytes)
-        .map_err(|_| "Malformed JWT header JSON".to_string())?;
-    if header.alg != Some("HS256") {
-        return Err("Unsupported JWT signing algorithm; expected HS256".to_string());
-    }
-
-    let signing_input = &token.as_bytes()[..header_b64.len() + 1 + payload_b64.len()];
-    let expected_sig = hmac_sha256_secret(signing_input);
-
-    let mut sig_stack = [0u8; 64];
-    let sig_heap;
-    let provided_sig: &[u8] = if sig_b64.len() <= 84 {
-        let n = URL_SAFE_NO_PAD
-            .decode_slice(sig_b64, &mut sig_stack)
-            .map_err(|_| "Malformed JWT signature base64url".to_string())?;
-        &sig_stack[..n]
-    } else {
-        sig_heap = URL_SAFE_NO_PAD
-            .decode(sig_b64)
-            .map_err(|_| "Malformed JWT signature base64url".to_string())?;
-        &sig_heap
-    };
-
-    if !constant_time_eq(&expected_sig, provided_sig) {
-        return Err("Invalid JWT cryptographic signature".to_string());
-    }
-
-    let mut payload_stack = [0u8; 2048];
-    let payload_heap;
-    let payload_bytes: &[u8] = if payload_b64.len() <= 2728 {
-        let n = URL_SAFE_NO_PAD
-            .decode_slice(payload_b64, &mut payload_stack)
-            .map_err(|_| "Malformed JWT payload base64url".to_string())?;
-        &payload_stack[..n]
-    } else {
-        payload_heap = URL_SAFE_NO_PAD
-            .decode(payload_b64)
-            .map_err(|_| "Malformed JWT payload base64url".to_string())?;
-        &payload_heap
-    };
-
+fn validate_oidc_claims(payload_bytes: &[u8]) -> Result<OidcClaims, String> {
     let claims: OidcClaims = serde_json::from_slice(payload_bytes)
         .map_err(|e| format!("Invalid OIDC claims schema: {}", e))?;
 
@@ -326,6 +229,45 @@ pub fn verify_jwt(token: &str) -> Result<OidcClaims, String> {
     Ok(claims)
 }
 
+fn verify_jwt_with_jwks(token: &str, jwks: &JwkSet) -> Result<OidcClaims, String> {
+    let (header, payload_bytes) = verify_jws_with_jwks(token, jwks, None)?;
+
+    // Reject flip receipts or other non-access-token JWS payloads to prevent cross-context confusion.
+    if let Some(typ) = header.typ.as_deref()
+        && (typ.eq_ignore_ascii_case(JWT_TYP_FLIP_RECEIPT)
+            || (!typ.eq_ignore_ascii_case(JWT_TYP_ACCESS_TOKEN)
+                && !typ.eq_ignore_ascii_case("at+jwt")))
+    {
+        return Err(format!(
+            "Invalid JWT 'typ' header '{}'; expected 'JWT' or 'at+jwt'",
+            typ
+        ));
+    }
+
+    validate_oidc_claims(&payload_bytes)
+}
+
+/// Verifies an asymmetric (`EdDSA` or `RS256`) OIDC JWT against the local public JWKS.
+/// Symmetric `HS256` and `alg: "none"` tokens are strictly rejected.
+pub fn verify_jwt(token: &str) -> Result<OidcClaims, String> {
+    verify_jwt_with_jwks(token, &KeyRing::global().jwks_document())
+}
+
+/// Verifies an OIDC JWT against the local keyring first, falling back to `OIDC_JWKS_URI` if configured.
+pub async fn verify_jwt_async(token: &str) -> Result<OidcClaims, String> {
+    match verify_jwt(token) {
+        Ok(claims) => Ok(claims),
+        Err(local_err) => {
+            let remote_uri = remote_jwks_uri();
+            if remote_uri.is_empty() {
+                return Err(local_err);
+            }
+            let remote_jwks = fetch_remote_jwks(remote_uri).await?;
+            verify_jwt_with_jwks(token, &remote_jwks)
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AuthError {
     MissingCredentials,
@@ -345,7 +287,7 @@ pub async fn resolve_principal(
         .ok_or(AuthError::MissingCredentials)?;
 
     if let Some(bearer_token) = auth_header.strip_prefix("Bearer ") {
-        let claims = match verify_jwt(bearer_token.trim()) {
+        let claims = match verify_jwt_async(bearer_token.trim()).await {
             Ok(c) => c,
             Err(e) => {
                 IAM_AUTHN_TOTAL
@@ -881,15 +823,14 @@ pub async fn record_iam_audit_event(
     lifecycle_stage: &str,
     details: &str,
 ) {
-    let _ = sqlx::query(
-        "INSERT INTO iam_audit_log (account_id, actor, event_type, lifecycle_stage, details) VALUES ($1, $2, $3, $4, $5)",
+    let _ = crate::ledger::append_audit_event(
+        pool,
+        account_id,
+        actor,
+        event_type,
+        lifecycle_stage,
+        details,
     )
-    .bind(account_id)
-    .bind(actor)
-    .bind(event_type)
-    .bind(lifecycle_stage)
-    .bind(details)
-    .execute(pool)
     .await;
 }
 
@@ -898,6 +839,9 @@ pub struct TokenIssueRequest {
     /// Preset persona ('executive', 'analyst', 'b2b_partner', 'scim_admin', 'governance_admin') or custom subject
     #[serde(default)]
     pub persona: Option<String>,
+    /// Asymmetric signing algorithm ('EdDSA' [default] or 'RS256')
+    #[serde(default)]
+    pub alg: Option<String>,
     #[serde(default)]
     pub sub: Option<String>,
     #[serde(default)]
@@ -921,6 +865,18 @@ pub struct TokenIssueRequest {
 #[post("/oauth2/token")]
 #[instrument(skip(req))]
 pub async fn issue_demo_oidc_token(req: web::Json<TokenIssueRequest>) -> impl Responder {
+    let alg = match req.alg.as_deref() {
+        Some(raw) => match SigningAlg::parse(raw) {
+            Ok(a) => a,
+            Err(msg) => {
+                return HttpResponse::BadRequest().json(serde_json::json!({
+                    "detail": msg
+                }));
+            }
+        },
+        None => SigningAlg::EdDsa,
+    };
+
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1038,16 +994,23 @@ pub async fn issue_demo_oidc_token(req: web::Json<TokenIssueRequest>) -> impl Re
         max_batch_shots: Some(req.max_batch_shots.unwrap_or(defaults.batch)),
     };
 
-    let token = mint_jwt(&claims);
+    let token = mint_jwt_with_alg(&claims, alg);
+    let kid = KeyRing::global().kid_for(alg);
     info!(
-        "Issued OIDC Bearer token for sub='{}', issuer='{}', persona='{}'",
-        claims.sub, claims.iss, persona
+        "Issued asymmetric {} OIDC Bearer token for sub='{}', issuer='{}', persona='{}', kid='{}'",
+        alg.as_str(),
+        claims.sub,
+        claims.iss,
+        persona,
+        kid
     );
 
     HttpResponse::Ok().json(serde_json::json!({
         "access_token": token,
         "token_type": "Bearer",
         "expires_in": 3600,
+        "alg": alg.as_str(),
+        "kid": kid,
         "issuer": claims.iss,
         "claims": claims
     }))
@@ -1064,9 +1027,11 @@ pub async fn openid_configuration() -> impl Responder {
         ],
         "token_endpoint": "/oauth2/token",
         "jwks_uri": "/.well-known/jwks.json",
+        "receipt_verification_endpoint": "/verify-receipt",
+        "ledger_verification_endpoint": "/ledger/verify",
         "response_types_supported": ["token", "id_token"],
         "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": ["HS256", "RS256"],
+        "id_token_signing_alg_values_supported": ["EdDSA", "RS256"],
         "scopes_supported": [
             "openid",
             "profile",
@@ -1098,18 +1063,5 @@ pub async fn openid_configuration() -> impl Responder {
 
 #[get("/.well-known/jwks.json")]
 pub async fn jwks_endpoint() -> impl Responder {
-    HttpResponse::Ok().json(serde_json::json!({
-        "keys": [
-            {
-                "kty": "oct",
-                "use": "sig",
-                "kid": "jordanlenchitz-iam-key-2026-01",
-                "alg": "HS256",
-                "issuer_federation": [
-                    "Okta Workforce Identity (https://jordanlenchitz.okta.com/oauth2/default)",
-                    "Auth0 B2B CIAM (https://identity.jordanlenchitz.com/)"
-                ]
-            }
-        ]
-    }))
+    HttpResponse::Ok().json(KeyRing::global().jwks_document())
 }

@@ -19,16 +19,25 @@ Okta Workforce (infra/okta.tf)   Auth0 CIAM (infra/auth0.tf)
        (src/iam.rs, src/scim.rs)
 ```
 
-## authentication (`src/iam.rs`)
+## authentication (`src/iam.rs`, `src/keys.rs`)
 
 requests to `/flip` and `/flip/batch` accept either:
 
-- `Authorization: Bearer <jwt>` signed with `HS256` (`OIDC_JWT_SECRET`) from a trusted issuer (`https://jordanlenchitz.okta.com/oauth2/default`, `https://identity.jordanlenchitz.com/`, or local `/oauth2/token`) with audience `api://quantum-coin-flip`.
+- `Authorization: Bearer <jwt>` asymmetrically signed with **Ed25519 (`EdDSA`)** or **RSA-2048 (`RS256`)** from a trusted issuer (`https://jordanlenchitz.okta.com/oauth2/default`, `https://identity.jordanlenchitz.com/`, or local `/oauth2/token`) with audience `api://quantum-coin-flip`. Symmetric `HS256` and `alg: none` tokens are strictly rejected.
 - `Authorization: Basic <base64>` verified against the `accounts` table in postgres using 35 rounds of `sha257sum`.
 
 in both paths, if the principal matches a row in `accounts` where `active = false`, the request is rejected with `403 Forbidden` regardless of whether the JWT has expired yet.
 
-for local testing without an Okta tenant, `POST /oauth2/token` mints a token for a preset persona (`executive`, `analyst`, `b2b_partner`, `scim_admin`) or custom claims.
+for local testing without an Okta tenant, `POST /oauth2/token` mints an asymmetric token (`"alg": "EdDSA"` by default, or `"RS256"`) for a preset persona (`executive`, `analyst`, `b2b_partner`, `scim_admin`) or custom claims. public keys are published at `GET /.well-known/jwks.json` (RFC 7517 / RFC 8037 public-only keys; private keys are loaded from `OIDC_ED25519_PRIVATE_KEY_PEM` / `OIDC_RSA_PRIVATE_KEY_PEM` or generated ephemerally on startup). External IdP JWKS can also be configured via `OIDC_JWKS_URI`.
+
+## cryptographic audit ledger & signed receipts (`src/ledger.rs`, `src/receipts.rs`)
+
+- **hash-chained ledger & audit log**: every row written to `ledger` and `iam_audit_log` is chained (`prev_hash` → SHA-256 `entry_hash`) under a PostgreSQL advisory transaction lock (`pg_advisory_xact_lock`) so concurrent flips and bulk batches cannot fork the chain.
+- **signed flip receipts**: `POST /flip` returns a compact JWS (`typ: quantum-flip-receipt+jwt`) signed with `EdDSA` (or `RS256` via `X-Receipt-Alg: RS256`). receipts are rejected if presented as OIDC Bearer tokens to prevent cross-context confusion.
+- **commit-reveal attestation**: passing `X-Client-Nonce` binds the caller's nonce into both the ledger row hash and the signed receipt's `commitment_hash`.
+- **public verification endpoints**:
+  - `GET /ledger/verify`: recomputes every row hash across `ledger` and `iam_audit_log`, returning `200 OK` (`VERIFIED`) or `409 Conflict` (`TAMPER_DETECTED`) if any row was modified or deleted.
+  - `POST /verify-receipt`: publicly verifies a receipt's asymmetric signature against JWKS and cross-checks its `ledger_id`, `prev_hash`, `entry_hash`, and `result` against PostgreSQL.
 
 ## authorization & qpu gating
 
@@ -67,3 +76,6 @@ okta lifecycle management pushes workday changes to `/scim/v2/Users` using `SCIM
 - `iam_authz_decisions_total{policy_layer, decision, reason}`
 - `scim_provisioning_events_total{operation, lifecycle_stage}`
 - `governance_certifications_total{decision}`
+- `ledger_integrity_checks_total{chain, outcome}`
+- `quantum_receipts_issued_total{alg}`
+- `quantum_receipt_verifications_total{outcome}`
