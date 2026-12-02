@@ -47,6 +47,10 @@ jobs:
         run: |
           cargo test --verbose
 
+      - name: Smoke-Test Benchmarks
+        run: |
+          cargo bench --bench perf -- --test
+
   validate-infra:
     name: Validate OpenTofu / Terraform
     runs-on: ubuntu-latest

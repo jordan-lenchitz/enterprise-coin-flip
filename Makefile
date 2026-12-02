@@ -1,6 +1,6 @@
 IAAC ?= $(shell command -v tofu 2>/dev/null || echo terraform)
 
-.PHONY: run test db-up db-down db-migrate infra-init infra-fmt infra-validate infra-plan infra-apply infra-destroy
+.PHONY: run test bench db-up db-down db-migrate infra-init infra-fmt infra-validate infra-plan infra-apply infra-destroy
 
 db-up:
 	docker compose up -d postgres
@@ -16,6 +16,9 @@ run:
 
 test:
 	cargo test
+
+bench:
+	cargo bench --bench perf
 
 infra-init:
 	$(IAAC) -chdir=infra init

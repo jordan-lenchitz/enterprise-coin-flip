@@ -142,6 +142,17 @@ fn remote_jwks_cache() -> &'static RwLock<Option<CachedJwks>> {
     CACHE.get_or_init(|| RwLock::new(None))
 }
 
+fn jwks_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 async fn fetch_remote_jwks(uri: &str) -> Result<JwkSet, String> {
     const TTL: Duration = Duration::from_secs(300);
 
@@ -154,13 +165,7 @@ async fn fetch_remote_jwks(uri: &str) -> Result<JwkSet, String> {
         }
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("Failed to build JWKS HTTP client: {}", e))?;
-
-    let resp = client
+    let resp = jwks_http_client()
         .get(uri)
         .send()
         .await
@@ -229,9 +234,10 @@ fn validate_oidc_claims(payload_bytes: &[u8]) -> Result<OidcClaims, String> {
     Ok(claims)
 }
 
-fn verify_jwt_with_jwks(token: &str, jwks: &JwkSet) -> Result<OidcClaims, String> {
-    let (header, payload_bytes) = verify_jws_with_jwks(token, jwks, None)?;
-
+fn validate_jwt_header_and_claims(
+    header: &crate::keys::JwsHeader,
+    payload_bytes: &[u8],
+) -> Result<OidcClaims, String> {
     // Reject flip receipts or other non-access-token JWS payloads to prevent cross-context confusion.
     if let Some(typ) = header.typ.as_deref()
         && (typ.eq_ignore_ascii_case(JWT_TYP_FLIP_RECEIPT)
@@ -244,13 +250,19 @@ fn verify_jwt_with_jwks(token: &str, jwks: &JwkSet) -> Result<OidcClaims, String
         ));
     }
 
-    validate_oidc_claims(&payload_bytes)
+    validate_oidc_claims(payload_bytes)
 }
 
-/// Verifies an asymmetric (`EdDSA` or `RS256`) OIDC JWT against the local public JWKS.
+fn verify_jwt_with_jwks(token: &str, jwks: &JwkSet) -> Result<OidcClaims, String> {
+    let (header, payload_bytes) = verify_jws_with_jwks(token, jwks, None)?;
+    validate_jwt_header_and_claims(&header, &payload_bytes)
+}
+
+/// Verifies an asymmetric (`EdDSA` or `RS256`) OIDC JWT against the local keyring.
 /// Symmetric `HS256` and `alg: "none"` tokens are strictly rejected.
 pub fn verify_jwt(token: &str) -> Result<OidcClaims, String> {
-    verify_jwt_with_jwks(token, &KeyRing::global().jwks_document())
+    let (header, payload_bytes) = KeyRing::global().verify_jws(token, None)?;
+    validate_jwt_header_and_claims(&header, &payload_bytes)
 }
 
 /// Verifies an OIDC JWT against the local keyring first, falling back to `OIDC_JWKS_URI` if configured.
@@ -1063,5 +1075,5 @@ pub async fn openid_configuration() -> impl Responder {
 
 #[get("/.well-known/jwks.json")]
 pub async fn jwks_endpoint() -> impl Responder {
-    HttpResponse::Ok().json(KeyRing::global().jwks_document())
+    HttpResponse::Ok().json(KeyRing::global().jwks_ref())
 }

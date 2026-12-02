@@ -49,6 +49,28 @@ pub fn format_cost_canonical(cost: f64) -> String {
     format!("{:.4}", cost)
 }
 
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[inline]
+fn sha256_json_hex<T: Serialize>(value: &T) -> String {
+    let mut writer = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut writer, value).expect("canonical JSON serialization failed");
+    hex::encode(writer.0.finalize())
+}
+
 /// Computes the deterministic SHA-256 hash-chain digest for a `ledger` row.
 pub fn compute_ledger_entry_hash(
     prev_hash: &str,
@@ -58,7 +80,7 @@ pub fn compute_ledger_entry_hash(
     result: &str,
     client_nonce: Option<&str>,
 ) -> String {
-    let canonical = serde_json::to_vec(&(
+    sha256_json_hex(&(
         "ledger-v1",
         prev_hash,
         account_id,
@@ -67,8 +89,6 @@ pub fn compute_ledger_entry_hash(
         result,
         client_nonce,
     ))
-    .expect("canonical ledger tuple serialization failed");
-    hex::encode(Sha256::digest(&canonical))
 }
 
 /// Computes the deterministic SHA-256 hash-chain digest for an `iam_audit_log` row.
@@ -80,7 +100,7 @@ pub fn compute_audit_entry_hash(
     lifecycle_stage: &str,
     details: &str,
 ) -> String {
-    let canonical = serde_json::to_vec(&(
+    sha256_json_hex(&(
         "iam-audit-v1",
         prev_hash,
         account_id,
@@ -89,15 +109,11 @@ pub fn compute_audit_entry_hash(
         lifecycle_stage,
         details,
     ))
-    .expect("canonical audit tuple serialization failed");
-    hex::encode(Sha256::digest(&canonical))
 }
 
 /// Computes the commit-reveal attestation digest binding a caller's nonce to the collapsed outcome.
 pub fn compute_commitment_hash(entry_hash: &str, client_nonce: &str, result: &str) -> String {
-    let canonical = serde_json::to_vec(&("commit-reveal-v1", entry_hash, client_nonce, result))
-        .expect("canonical commitment tuple serialization failed");
-    hex::encode(Sha256::digest(&canonical))
+    sha256_json_hex(&("commit-reveal-v1", entry_hash, client_nonce, result))
 }
 
 /// Appends a single tamper-evident hash-chained row to `ledger` inside an advisory-locked transaction.
@@ -422,7 +438,12 @@ pub async fn verify_audit_chain(pool: &sqlx::PgPool) -> Result<ChainVerification
 #[get("/ledger/verify")]
 #[instrument(skip(pool))]
 pub async fn verify_ledger_endpoint(pool: web::Data<sqlx::PgPool>) -> impl Responder {
-    let ledger_summary = match verify_ledger_chain(pool.get_ref()).await {
+    let (ledger_res, audit_res) = tokio::join!(
+        verify_ledger_chain(pool.get_ref()),
+        verify_audit_chain(pool.get_ref())
+    );
+
+    let ledger_summary = match ledger_res {
         Ok(s) => s,
         Err(e) => {
             return HttpResponse::InternalServerError().json(serde_json::json!({
@@ -431,7 +452,7 @@ pub async fn verify_ledger_endpoint(pool: web::Data<sqlx::PgPool>) -> impl Respo
         }
     };
 
-    let audit_summary = match verify_audit_chain(pool.get_ref()).await {
+    let audit_summary = match audit_res {
         Ok(s) => s,
         Err(e) => {
             return HttpResponse::InternalServerError().json(serde_json::json!({
@@ -461,4 +482,57 @@ pub async fn verify_ledger_endpoint(pool: web::Data<sqlx::PgPool>) -> impl Respo
         "ledger": ledger_summary,
         "iam_audit_log": audit_summary
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_streaming_ledger_hashes_match_canonical_json_sha256() {
+        let entry_hash = compute_ledger_entry_hash(
+            GENESIS_HASH,
+            Some(42),
+            "Pure-Rust Fallback State Vector Simulator",
+            "0.0000",
+            "HEADS",
+            Some("nonce-abc"),
+        );
+        let expected_entry_canonical = serde_json::to_vec(&(
+            "ledger-v1",
+            GENESIS_HASH,
+            Some(42),
+            "Pure-Rust Fallback State Vector Simulator",
+            "0.0000",
+            "HEADS",
+            Some("nonce-abc"),
+        ))
+        .unwrap();
+        assert_eq!(entry_hash, hex::encode(Sha256::digest(&expected_entry_canonical)));
+
+        let audit_hash = compute_audit_entry_hash(
+            GENESIS_HASH,
+            Some(42),
+            "ceo",
+            "IAM_POLICY_ALLOW",
+            "AUTHZ",
+            "Executive tier authorized",
+        );
+        let expected_audit_canonical = serde_json::to_vec(&(
+            "iam-audit-v1",
+            GENESIS_HASH,
+            Some(42),
+            "ceo",
+            "IAM_POLICY_ALLOW",
+            "AUTHZ",
+            "Executive tier authorized",
+        ))
+        .unwrap();
+        assert_eq!(audit_hash, hex::encode(Sha256::digest(&expected_audit_canonical)));
+
+        let commit_hash = compute_commitment_hash(&entry_hash, "nonce-abc", "HEADS");
+        let expected_commit_canonical =
+            serde_json::to_vec(&("commit-reveal-v1", &entry_hash, "nonce-abc", "HEADS")).unwrap();
+        assert_eq!(commit_hash, hex::encode(Sha256::digest(&expected_commit_canonical)));
+    }
 }

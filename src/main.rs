@@ -4,27 +4,12 @@
 //! 1-bit quantum entropy collapse via the IonQ Aria physical quantum processing unit (QPU)
 //! or falling back to a deterministic local pure-rust state vector simulator
 
-pub mod crypto;
-pub mod handlers;
-pub mod iam;
-pub mod keys;
-pub mod ledger;
-pub mod quantum_simulator;
-pub mod receipts;
-pub mod scim;
-pub mod telemetry;
+use enterprise_coin_flip::{handlers, iam, init_db, ledger, receipts, scim, telemetry};
 
 use actix_web::{web, App, HttpServer};
 use std::env;
 use tracing::info;
 use tracing_actix_web::TracingLogger;
-
-pub async fn init_db(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(include_str!("../db/init.sql"))
-        .execute(pool)
-        .await?;
-    Ok(())
-}
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -84,7 +69,6 @@ async fn main() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-
     use actix_web::{App, test, web};
 
     #[actix_web::test]
@@ -92,7 +76,7 @@ mod tests {
         unsafe {
             std::env::remove_var("IONQ_API_KEY");
         }
-        let (bit, env) = crate::handlers::run_quantum_flip().await;
+        let (bit, env) = enterprise_coin_flip::handlers::run_quantum_flip().await;
         assert!(bit == 0 || bit == 1);
         assert_eq!(env, "Pure-Rust Fallback State Vector Simulator");
     }
@@ -102,7 +86,7 @@ mod tests {
         unsafe {
             std::env::remove_var("IONQ_API_KEY");
         }
-        let app = test::init_service(App::new().service(crate::handlers::get_ui)).await;
+        let app = test::init_service(App::new().service(enterprise_coin_flip::handlers::get_ui)).await;
         let req = test::TestRequest::get().uri("/").to_request();
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -117,7 +101,7 @@ mod tests {
         let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://admin:password@localhost:5432/coinflip".to_string());
         let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
         INIT.get_or_init(|| async {
-            crate::init_db(&pool).await.unwrap();
+            enterprise_coin_flip::init_db(&pool).await.unwrap();
         })
         .await;
         pool
@@ -126,7 +110,7 @@ mod tests {
     #[actix_web::test]
     async fn test_flip_unauthorized() {
         let pool = get_test_pool().await;
-        let app = test::init_service(App::new().app_data(web::Data::new(pool)).service(crate::handlers::flip_coin)).await;
+        let app = test::init_service(App::new().app_data(web::Data::new(pool)).service(enterprise_coin_flip::handlers::flip_coin)).await;
         let req = test::TestRequest::post().uri("/flip").to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), actix_web::http::StatusCode::UNAUTHORIZED);
@@ -135,7 +119,7 @@ mod tests {
     #[actix_web::test]
     async fn test_flip_incorrect_credentials() {
         let pool = get_test_pool().await;
-        let app = test::init_service(App::new().app_data(web::Data::new(pool)).service(crate::handlers::flip_coin)).await;
+        let app = test::init_service(App::new().app_data(web::Data::new(pool)).service(enterprise_coin_flip::handlers::flip_coin)).await;
         let req = test::TestRequest::post()
             .uri("/flip")
             .insert_header((
@@ -153,7 +137,7 @@ mod tests {
             std::env::remove_var("IONQ_API_KEY");
         }
         let pool = get_test_pool().await;
-        let app = test::init_service(App::new().app_data(web::Data::new(pool)).service(crate::handlers::flip_coin)).await;
+        let app = test::init_service(App::new().app_data(web::Data::new(pool)).service(enterprise_coin_flip::handlers::flip_coin)).await;
         let req = test::TestRequest::post()
             .uri("/flip")
             .insert_header((
@@ -176,7 +160,7 @@ mod tests {
 
     #[actix_web::test]
     async fn test_healthz() {
-        let app = test::init_service(App::new().service(crate::handlers::healthz)).await;
+        let app = test::init_service(App::new().service(enterprise_coin_flip::handlers::healthz)).await;
         let req = test::TestRequest::get().uri("/healthz").to_request();
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -191,7 +175,7 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool))
-                .service(crate::handlers::readyz),
+                .service(enterprise_coin_flip::handlers::readyz),
         )
         .await;
         let req = test::TestRequest::get().uri("/readyz").to_request();
@@ -212,9 +196,9 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool))
-                .service(crate::iam::issue_demo_oidc_token)
-                .service(crate::handlers::flip_coin)
-                .service(crate::handlers::flip_coin_batch),
+                .service(enterprise_coin_flip::iam::issue_demo_oidc_token)
+                .service(enterprise_coin_flip::handlers::flip_coin)
+                .service(enterprise_coin_flip::handlers::flip_coin_batch),
         )
         .await;
 
@@ -277,13 +261,13 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool))
-                .service(crate::iam::issue_demo_oidc_token)
-                .service(crate::handlers::flip_coin)
-                .service(crate::scim::create_scim_user)
-                .service(crate::scim::patch_scim_user)
-                .service(crate::scim::delete_scim_user)
-                .service(crate::scim::get_access_review)
-                .service(crate::scim::certify_access),
+                .service(enterprise_coin_flip::iam::issue_demo_oidc_token)
+                .service(enterprise_coin_flip::handlers::flip_coin)
+                .service(enterprise_coin_flip::scim::create_scim_user)
+                .service(enterprise_coin_flip::scim::patch_scim_user)
+                .service(enterprise_coin_flip::scim::delete_scim_user)
+                .service(enterprise_coin_flip::scim::get_access_review)
+                .service(enterprise_coin_flip::scim::certify_access),
         )
         .await;
 
@@ -399,11 +383,11 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool.clone()))
-                .service(crate::iam::issue_demo_oidc_token)
-                .service(crate::handlers::flip_coin)
-                .service(crate::scim::create_scim_user)
-                .service(crate::scim::get_access_review)
-                .service(crate::scim::dispute_superposition),
+                .service(enterprise_coin_flip::iam::issue_demo_oidc_token)
+                .service(enterprise_coin_flip::handlers::flip_coin)
+                .service(enterprise_coin_flip::scim::create_scim_user)
+                .service(enterprise_coin_flip::scim::get_access_review)
+                .service(enterprise_coin_flip::scim::dispute_superposition),
         )
         .await;
 
@@ -549,9 +533,9 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool.clone()))
-                .service(crate::iam::issue_demo_oidc_token)
-                .service(crate::handlers::flip_coin_batch)
-                .service(crate::scim::create_scim_user),
+                .service(enterprise_coin_flip::iam::issue_demo_oidc_token)
+                .service(enterprise_coin_flip::handlers::flip_coin_batch)
+                .service(enterprise_coin_flip::scim::create_scim_user),
         )
         .await;
 
@@ -601,10 +585,10 @@ mod tests {
         let jwt = tok_json["access_token"].as_str().unwrap().to_string();
 
         // Verify valid and tampered JWT error paths
-        assert!(crate::iam::verify_jwt(&jwt).is_ok());
-        assert!(crate::iam::verify_jwt("not.a.valid.jwt").is_err());
+        assert!(enterprise_coin_flip::iam::verify_jwt(&jwt).is_ok());
+        assert!(enterprise_coin_flip::iam::verify_jwt("not.a.valid.jwt").is_err());
         let tampered = format!("{}x", &jwt[..jwt.len() - 1]);
-        assert!(crate::iam::verify_jwt(&tampered).is_err());
+        assert!(enterprise_coin_flip::iam::verify_jwt(&tampered).is_err());
 
         // Trigger a 25-shot batch and poll briefly until background bulk UNNEST insert commits
         let batch_req = test::TestRequest::post()
@@ -639,9 +623,9 @@ mod tests {
     async fn test_asymmetric_jwks_ed25519_rs256_and_security_rejections() {
         let app = test::init_service(
             App::new()
-                .service(crate::iam::issue_demo_oidc_token)
-                .service(crate::iam::openid_configuration)
-                .service(crate::iam::jwks_endpoint),
+                .service(enterprise_coin_flip::iam::issue_demo_oidc_token)
+                .service(enterprise_coin_flip::iam::openid_configuration)
+                .service(enterprise_coin_flip::iam::jwks_endpoint),
         )
         .await;
 
@@ -686,7 +670,7 @@ mod tests {
                 );
             }
         }
-        let jwks: crate::keys::JwkSet = serde_json::from_slice(&jwks_bytes).unwrap();
+        let jwks: enterprise_coin_flip::keys::JwkSet = serde_json::from_slice(&jwks_bytes).unwrap();
 
         // 3. Mint EdDSA token (default) and verify offline using published JWKS
         let ed_resp = test::call_service(
@@ -702,8 +686,8 @@ mod tests {
             serde_json::from_slice(&test::read_body(ed_resp).await).unwrap();
         assert_eq!(ed_json["alg"], "EdDSA");
         let ed_token = ed_json["access_token"].as_str().unwrap();
-        assert!(crate::iam::verify_jwt(ed_token).is_ok());
-        assert!(crate::keys::verify_jws_with_jwks(ed_token, &jwks, Some("JWT")).is_ok());
+        assert!(enterprise_coin_flip::iam::verify_jwt(ed_token).is_ok());
+        assert!(enterprise_coin_flip::keys::verify_jws_with_jwks(ed_token, &jwks, Some("JWT")).is_ok());
 
         // 4. Mint RS256 token and verify offline using published JWKS
         let rsa_resp = test::call_service(
@@ -719,8 +703,8 @@ mod tests {
             serde_json::from_slice(&test::read_body(rsa_resp).await).unwrap();
         assert_eq!(rsa_json["alg"], "RS256");
         let rsa_token = rsa_json["access_token"].as_str().unwrap();
-        assert!(crate::iam::verify_jwt(rsa_token).is_ok());
-        assert!(crate::keys::verify_jws_with_jwks(rsa_token, &jwks, Some("JWT")).is_ok());
+        assert!(enterprise_coin_flip::iam::verify_jwt(rsa_token).is_ok());
+        assert!(enterprise_coin_flip::keys::verify_jws_with_jwks(rsa_token, &jwks, Some("JWT")).is_ok());
 
         // 5. Requesting HS256 or 'none' at /oauth2/token is rejected with 400
         let hs_req_resp = test::call_service(
@@ -740,8 +724,8 @@ mod tests {
         let none_header = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(br#"{"alg":"none","typ":"JWT"}"#);
         let payload = ed_token.split('.').nth(1).unwrap();
-        assert!(crate::iam::verify_jwt(&format!("{}.{}.fakesig", hs_header, payload)).is_err());
-        assert!(crate::iam::verify_jwt(&format!("{}.{}.fakesig", none_header, payload)).is_err());
+        assert!(enterprise_coin_flip::iam::verify_jwt(&format!("{}.{}.fakesig", hs_header, payload)).is_err());
+        assert!(enterprise_coin_flip::iam::verify_jwt(&format!("{}.{}.fakesig", none_header, payload)).is_err());
     }
 
     #[actix_web::test]
@@ -754,11 +738,11 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool.clone()))
-                .service(crate::iam::issue_demo_oidc_token)
-                .service(crate::iam::jwks_endpoint)
-                .service(crate::handlers::flip_coin)
-                .service(crate::ledger::verify_ledger_endpoint)
-                .service(crate::receipts::verify_receipt_endpoint),
+                .service(enterprise_coin_flip::iam::issue_demo_oidc_token)
+                .service(enterprise_coin_flip::iam::jwks_endpoint)
+                .service(enterprise_coin_flip::handlers::flip_coin)
+                .service(enterprise_coin_flip::ledger::verify_ledger_endpoint)
+                .service(enterprise_coin_flip::receipts::verify_receipt_endpoint),
         )
         .await;
 
@@ -822,7 +806,7 @@ mod tests {
         assert_eq!(rs_flip_json["receipt"]["alg"], "RS256");
 
         // 3. Cross-context safety: a signed flip receipt MUST NOT be accepted as an OIDC Bearer token
-        assert!(crate::iam::verify_jwt(&receipt_token).is_err());
+        assert!(enterprise_coin_flip::iam::verify_jwt(&receipt_token).is_err());
 
         // 4. Verify both EdDSA and RS256 receipts via POST /verify-receipt
         for tok in [receipt_token.as_str(), rs_receipt_token] {
