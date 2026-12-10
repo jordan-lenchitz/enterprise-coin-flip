@@ -3,8 +3,29 @@ name: Test Suite
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'benches/**'
+      - 'db/**'
+      - 'infra/**'
+      - 'enterprise-macros/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Dockerfile'
+      - '.github/workflows/test.yml'
   pull_request:
     branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'benches/**'
+      - 'db/**'
+      - 'infra/**'
+      - 'enterprise-macros/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Dockerfile'
+      - '.github/workflows/test.yml'
+  workflow_dispatch:
 
 env:
   DATABASE_URL: "postgresql://admin:password@localhost:5432/coinflip?sslmode=disable"
