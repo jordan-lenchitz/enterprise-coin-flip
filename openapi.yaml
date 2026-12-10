@@ -265,6 +265,23 @@ paths:
           description: eigenstate upheld
         '403':
           description: two-person integrity violation
+  /meta/compliance-matrix:
+    get:
+      summary: compile-time SOC 2 compliance matrix and memory-safety attestation
+      description: returns the compile-time inventory of all endpoints annotated with enterprise_audited via the enterprise-macros workspace proc-macro crate, along with rust edition, memory-safety policy, and pure-rust crypto backend metadata.
+      responses:
+        '200':
+          description: compile-time compliance matrix
+          headers:
+            X-Memory-Safety:
+              description: compile-time unsafe code policy enforced across the workspace
+              schema:
+                type: string
+                example: forbid(unsafe_code)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceMatrixResponse'
 components:
   securitySchemes:
     bearerAuth:
@@ -374,3 +391,60 @@ components:
         detail:
           type: string
           example: incorrect enterprise credentials
+    AuditedEndpoint:
+      type: object
+      required:
+        - fn_name
+        - method
+        - path
+        - soc2_control
+        - policy_tier
+        - description
+      properties:
+        fn_name:
+          type: string
+          example: flip_coin
+        method:
+          type: string
+          example: POST
+        path:
+          type: string
+          example: /flip
+        soc2_control:
+          type: string
+          example: CC6.1
+        policy_tier:
+          type: string
+          example: qpu-gated
+        description:
+          type: string
+          example: 1-bit quantum entropy collapse with signed receipt
+    ComplianceMatrixResponse:
+      type: object
+      required:
+        - service
+        - rust_edition
+        - memory_safety
+        - crypto_backend
+        - total_audited_endpoints
+        - endpoints
+      properties:
+        service:
+          type: string
+          example: enterprise-coin-flip
+        rust_edition:
+          type: string
+          example: '2024'
+        memory_safety:
+          type: string
+          example: '#![forbid(unsafe_code)]'
+        crypto_backend:
+          type: string
+          example: pure-rust (ed25519-dalek + rsa + rustls)
+        total_audited_endpoints:
+          type: integer
+          example: 5
+        endpoints:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditedEndpoint'
