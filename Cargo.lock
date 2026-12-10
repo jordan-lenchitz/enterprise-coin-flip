@@ -839,6 +839,7 @@ dependencies = [
 name = "enterprise-macros"
 version = "0.1.0"
 dependencies = [
+ "inventory",
  "proc-macro2",
  "quote",
  "syn",

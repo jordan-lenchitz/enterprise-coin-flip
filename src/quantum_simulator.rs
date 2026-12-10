@@ -12,6 +12,14 @@ impl Complex {
         Complex { re, im }
     }
 
+    /// Returns the squared magnitude `re² + im²` of this complex amplitude.
+    ///
+    /// ```
+    /// use enterprise_coin_flip::quantum_simulator::Complex;
+    ///
+    /// let c = Complex::new(3.0, 4.0);
+    /// assert_eq!(c.mag_sq(), 25.0);
+    /// ```
     #[inline]
     pub fn mag_sq(self) -> f64 {
         self.re * self.re + self.im * self.im
@@ -30,6 +38,16 @@ impl QuantumState {
         }
     }
 
+    /// Applies the single-qubit Hadamard gate `H`, placing `|0⟩` into an equal superposition.
+    ///
+    /// ```
+    /// use enterprise_coin_flip::quantum_simulator::QuantumState;
+    ///
+    /// let mut state = QuantumState::new_zero_state();
+    /// state.apply_hadamard();
+    /// assert!((state.amplitudes[0].mag_sq() - 0.5).abs() < 1e-12);
+    /// assert!((state.amplitudes[1].mag_sq() - 0.5).abs() < 1e-12);
+    /// ```
     #[inline]
     pub fn apply_hadamard(&mut self) {
         let inv_sqrt2 = 1.0 / std::f64::consts::SQRT_2;
@@ -58,6 +76,14 @@ impl QuantumState {
     }
 }
 
+/// Prepares a single qubit in `|0⟩`, applies a Hadamard gate, and measures a single bit (`0` or `1`).
+///
+/// ```
+/// use enterprise_coin_flip::quantum_simulator::simulate_coin_flip;
+///
+/// let bit = simulate_coin_flip();
+/// assert!(bit == 0 || bit == 1);
+/// ```
 #[inline]
 pub fn simulate_coin_flip() -> u8 {
     let mut state = QuantumState::new_zero_state();
@@ -67,6 +93,14 @@ pub fn simulate_coin_flip() -> u8 {
 
 /// Simulates `count` independent Hadamard coin flips while reusing the prepared
 /// superposition probability and a single thread-local RNG handle.
+///
+/// ```
+/// use enterprise_coin_flip::quantum_simulator::simulate_coin_flips;
+///
+/// let bits = simulate_coin_flips(64);
+/// assert_eq!(bits.len(), 64);
+/// assert!(bits.iter().all(|&b| b == 0 || b == 1));
+/// ```
 pub fn simulate_coin_flips(count: usize) -> Vec<u8> {
     let mut state = QuantumState::new_zero_state();
     state.apply_hadamard();

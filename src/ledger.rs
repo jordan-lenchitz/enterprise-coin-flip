@@ -44,6 +44,14 @@ pub struct ChainVerificationSummary {
     pub tampered_entries: Vec<TamperedEntry>,
 }
 
+/// Formats a USD cost to the canonical 4-decimal string used in hash-chain commitments.
+///
+/// ```
+/// use enterprise_coin_flip::ledger::format_cost_canonical;
+///
+/// assert_eq!(format_cost_canonical(12.42), "12.4200");
+/// assert_eq!(format_cost_canonical(0.0), "0.0000");
+/// ```
 #[inline]
 pub fn format_cost_canonical(cost: f64) -> String {
     format!("{:.4}", cost)
@@ -72,6 +80,15 @@ fn sha256_json_hex<T: Serialize>(value: &T) -> String {
 }
 
 /// Computes the deterministic SHA-256 hash-chain digest for a `ledger` row.
+///
+/// ```
+/// use enterprise_coin_flip::ledger::{compute_ledger_entry_hash, GENESIS_HASH};
+///
+/// let h1 = compute_ledger_entry_hash(GENESIS_HASH, Some(1), "sim", "0.0000", "HEADS", None);
+/// let h2 = compute_ledger_entry_hash(&h1, Some(1), "sim", "0.0000", "TAILS", Some("nonce-1"));
+/// assert_eq!(h1.len(), 64);
+/// assert_ne!(h1, h2);
+/// ```
 pub fn compute_ledger_entry_hash(
     prev_hash: &str,
     account_id: Option<i32>,
@@ -112,6 +129,16 @@ pub fn compute_audit_entry_hash(
 }
 
 /// Computes the commit-reveal attestation digest binding a caller's nonce to the collapsed outcome.
+/// Computes the commit-reveal SHA-256 commitment binding a ledger entry hash, client nonce, and flip outcome.
+///
+/// ```
+/// use enterprise_coin_flip::ledger::{compute_commitment_hash, GENESIS_HASH};
+///
+/// let c1 = compute_commitment_hash(GENESIS_HASH, "client-nonce-42", "HEADS");
+/// let c2 = compute_commitment_hash(GENESIS_HASH, "client-nonce-42", "TAILS");
+/// assert_eq!(c1.len(), 64);
+/// assert_ne!(c1, c2);
+/// ```
 pub fn compute_commitment_hash(entry_hash: &str, client_nonce: &str, result: &str) -> String {
     sha256_json_hex(&("commit-reveal-v1", entry_hash, client_nonce, result))
 }

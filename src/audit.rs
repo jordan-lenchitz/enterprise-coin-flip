@@ -24,6 +24,14 @@ pub struct ComplianceMatrixResponse {
 }
 
 /// Returns the compile-time inventory of all `#[enterprise_audited]` endpoints.
+///
+/// ```
+/// use enterprise_coin_flip::audit::collect_audited_endpoints;
+///
+/// let endpoints = collect_audited_endpoints();
+/// assert!(endpoints.len() >= 5);
+/// assert!(endpoints.iter().any(|e| e.path == "/flip" && e.method == "POST"));
+/// ```
 pub fn collect_audited_endpoints() -> Vec<AuditedEndpoint> {
     let mut endpoints: Vec<AuditedEndpoint> = inventory::iter::<AuditedEndpoint>()
         .copied()

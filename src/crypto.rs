@@ -22,6 +22,16 @@ fn sha256_hex_reversed_suffix(input: &[u8], hex_buf: &mut [u8; 64]) {
 }
 
 /// Computes the 35-round interleaved SHA-257 digest using fixed stack buffers.
+///
+/// ```
+/// use enterprise_coin_flip::crypto::calculate_sha257sum;
+///
+/// let digest = calculate_sha257sum("111111111111111111111");
+/// assert_eq!(
+///     digest,
+///     "18bb824a4ad1f39be49cc91af302dad50e27f9af7ff17b5dade977dc3beb0a58"
+/// );
+/// ```
 pub fn calculate_sha257sum(data: &str) -> String {
     let mut hex_buf = [0u8; 64];
     let mut interleaved_buf = [0u8; 256];

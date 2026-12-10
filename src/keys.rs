@@ -41,6 +41,17 @@ impl SigningAlg {
         }
     }
 
+    /// Parses a supported asymmetric JWS signing algorithm (`EdDSA` or `RS256`),
+    /// rejecting symmetric or unknown algorithms such as `HS256` and `none`.
+    ///
+    /// ```
+    /// use enterprise_coin_flip::keys::SigningAlg;
+    ///
+    /// assert_eq!(SigningAlg::parse("EdDSA").unwrap(), SigningAlg::EdDsa);
+    /// assert_eq!(SigningAlg::parse("rs256").unwrap(), SigningAlg::Rs256);
+    /// assert!(SigningAlg::parse("HS256").is_err());
+    /// assert!(SigningAlg::parse("none").is_err());
+    /// ```
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim() {
             "EdDSA" | "eddsa" | "EDDSA" | "Ed25519" | "ed25519" => Ok(SigningAlg::EdDsa),
@@ -265,6 +276,21 @@ impl KeyRing {
     }
 
     /// Signs a compact JWS (`header.payload.signature`) with the requested asymmetric algorithm.
+    ///
+    /// ```
+    /// use enterprise_coin_flip::keys::{
+    ///     verify_jws_with_jwks, KeyRing, SigningAlg, JWT_TYP_FLIP_RECEIPT,
+    /// };
+    ///
+    /// let ring = KeyRing::global();
+    /// let token = ring
+    ///     .sign_jws(SigningAlg::EdDsa, JWT_TYP_FLIP_RECEIPT, br#"{"result":"HEADS"}"#)
+    ///     .unwrap();
+    /// let (header, payload) =
+    ///     verify_jws_with_jwks(&token, ring.jwks_ref(), Some(JWT_TYP_FLIP_RECEIPT)).unwrap();
+    /// assert_eq!(header.alg, "EdDSA");
+    /// assert_eq!(payload, br#"{"result":"HEADS"}"#);
+    /// ```
     pub fn sign_jws(
         &self,
         alg: SigningAlg,

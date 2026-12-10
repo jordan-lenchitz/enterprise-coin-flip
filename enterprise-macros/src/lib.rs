@@ -99,6 +99,101 @@ fn extract_route_info(attrs: &[Attribute]) -> (String, String) {
 ///
 /// Place `#[enterprise_audited(...)]` *above* the Actix route attribute (`#[get(...)]` / `#[post(...)]`)
 /// so the macro can automatically inspect the HTTP method and route path at compile time.
+///
+/// ```
+/// # pub mod audit {
+/// #     #[derive(Debug, Clone, Copy)]
+/// #     pub struct AuditedEndpoint {
+/// #         pub fn_name: &'static str,
+/// #         pub method: &'static str,
+/// #         pub path: &'static str,
+/// #         pub soc2_control: &'static str,
+/// #         pub policy_tier: &'static str,
+/// #         pub description: &'static str,
+/// #     }
+/// #     inventory::collect!(AuditedEndpoint);
+/// # }
+/// use enterprise_macros::enterprise_audited;
+///
+/// #[enterprise_audited(soc2 = "CC6.1", tier = "qpu-gated", description = "demo flip")]
+/// fn demo_flip() {}
+///
+/// fn main() {
+///     let entries: Vec<_> = inventory::iter::<crate::audit::AuditedEndpoint>().collect();
+///     assert_eq!(entries.len(), 1);
+///     assert_eq!(entries[0].fn_name, "demo_flip");
+///     assert_eq!(entries[0].soc2_control, "CC6.1");
+///     assert_eq!(entries[0].policy_tier, "qpu-gated");
+/// }
+/// ```
+///
+/// Multiple endpoints can be registered in the same crate, and `description` is optional:
+///
+/// ```
+/// # pub mod audit {
+/// #     #[derive(Debug, Clone, Copy)]
+/// #     pub struct AuditedEndpoint {
+/// #         pub fn_name: &'static str,
+/// #         pub method: &'static str,
+/// #         pub path: &'static str,
+/// #         pub soc2_control: &'static str,
+/// #         pub policy_tier: &'static str,
+/// #         pub description: &'static str,
+/// #     }
+/// #     inventory::collect!(AuditedEndpoint);
+/// # }
+/// use enterprise_macros::enterprise_audited;
+///
+/// #[enterprise_audited(soc2 = "CC6.1", tier = "qpu")]
+/// fn first_handler() {}
+///
+/// #[enterprise_audited(soc2 = "CC7.2", tier = "public-verify")]
+/// fn second_handler() {}
+///
+/// fn main() {
+///     let mut names: Vec<_> = inventory::iter::<crate::audit::AuditedEndpoint>()
+///         .map(|e| (e.fn_name, e.description))
+///         .collect();
+///     names.sort();
+///     assert_eq!(names, vec![("first_handler", ""), ("second_handler", "")]);
+/// }
+/// ```
+///
+/// Omitting a required attribute such as `tier` is rejected at compile time:
+///
+/// ```compile_fail
+/// use enterprise_macros::enterprise_audited;
+///
+/// #[enterprise_audited(soc2 = "CC6.1")]
+/// fn missing_tier() {}
+/// ```
+///
+/// Omitting `soc2` is also rejected at compile time:
+///
+/// ```compile_fail
+/// use enterprise_macros::enterprise_audited;
+///
+/// #[enterprise_audited(tier = "qpu")]
+/// fn missing_soc2() {}
+/// ```
+///
+/// Unknown attribute keys are rejected at compile time:
+///
+/// ```compile_fail
+/// use enterprise_macros::enterprise_audited;
+///
+/// #[enterprise_audited(soc2 = "CC6.1", tier = "qpu", unknown = "nope")]
+/// fn unknown_key() {}
+/// ```
+///
+/// Non-string literal values are rejected at compile time:
+///
+/// ```compile_fail
+/// use enterprise_macros::enterprise_audited;
+///
+/// #[enterprise_audited(soc2 = 601, tier = "qpu")]
+/// fn non_string_value() {}
+/// ```
 #[proc_macro_attribute]
 pub fn enterprise_audited(args: TokenStream, input: TokenStream) -> TokenStream {
     let audit_args = parse_macro_input!(args as AuditArgs);
