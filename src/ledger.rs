@@ -1,21 +1,21 @@
 use actix_web::{get, web, HttpResponse, Responder};
-use lazy_static::lazy_static;
 use prometheus::{register_int_counter_vec, IntCounterVec};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use std::sync::LazyLock;
 use tracing::{instrument, warn};
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-lazy_static! {
-    pub static ref LEDGER_INTEGRITY_CHECKS: IntCounterVec = register_int_counter_vec!(
+pub static LEDGER_INTEGRITY_CHECKS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
         "ledger_integrity_checks_total",
         "Total cryptographic hash-chain integrity verifications by chain and outcome",
         &["chain", "outcome"]
     )
-    .unwrap();
-}
+    .unwrap()
+});
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LedgerEntryAnchor {
@@ -435,6 +435,11 @@ pub async fn verify_audit_chain(pool: &sqlx::PgPool) -> Result<ChainVerification
 }
 
 /// Public cryptographic audit endpoint verifying both `ledger` and `iam_audit_log` hash chains.
+#[enterprise_macros::enterprise_audited(
+    soc2 = "CC7.2",
+    tier = "public-verify",
+    description = "Tamper-evident SHA-256 hash-chain integrity check"
+)]
 #[get("/ledger/verify")]
 #[instrument(skip(pool))]
 pub async fn verify_ledger_endpoint(pool: web::Data<sqlx::PgPool>) -> impl Responder {

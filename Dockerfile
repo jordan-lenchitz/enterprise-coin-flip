@@ -1,13 +1,10 @@
-# Build stage
+# Build stage (pure-Rust crypto & rustls — no pkg-config or libssl-dev needed!)
 FROM rust:1.100-slim AS builder
 WORKDIR /app
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-# Cache Cargo dependency compilation separately from application source edits
+# Cache Cargo workspace dependency compilation separately from application source edits
 COPY Cargo.toml Cargo.lock ./
+COPY enterprise-macros ./enterprise-macros
 RUN mkdir src && echo "fn main() {}" > src/main.rs \
     && cargo build --release \
     && rm -rf src target/release/enterprise-coin-flip target/release/deps/enterprise_coin_flip*
@@ -15,10 +12,10 @@ RUN mkdir src && echo "fn main() {}" > src/main.rs \
 COPY . .
 RUN cargo build --release
 
-# Final stage (hardened non-root runtime)
+# Final stage (hardened non-root runtime, zero libssl3 dependency)
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libssl3 ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 appuser \
     && useradd --system --uid 10001 --gid appuser --no-create-home --shell /usr/sbin/nologin appuser

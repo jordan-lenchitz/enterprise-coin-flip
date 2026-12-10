@@ -1,8 +1,8 @@
 use actix_web::{post, web, HttpResponse, Responder};
-use lazy_static::lazy_static;
 use prometheus::{register_int_counter_vec, IntCounterVec};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, instrument, warn};
 
@@ -10,20 +10,22 @@ use crate::iam::DEFAULT_LOCAL_ISSUER;
 use crate::keys::{JwsHeader, KeyRing, SigningAlg, JWT_TYP_FLIP_RECEIPT};
 use crate::ledger::{compute_commitment_hash, compute_ledger_entry_hash};
 
-lazy_static! {
-    pub static ref RECEIPTS_ISSUED_TOTAL: IntCounterVec = register_int_counter_vec!(
+pub static RECEIPTS_ISSUED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
         "quantum_receipts_issued_total",
         "Total cryptographically signed quantum flip receipts issued by signing algorithm",
         &["alg"]
     )
-    .unwrap();
-    pub static ref RECEIPT_VERIFICATIONS_TOTAL: IntCounterVec = register_int_counter_vec!(
+    .unwrap()
+});
+pub static RECEIPT_VERIFICATIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
         "quantum_receipt_verifications_total",
         "Total flip receipt verification attempts by outcome",
         &["outcome"]
     )
-    .unwrap();
-}
+    .unwrap()
+});
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlipReceiptClaims {
@@ -150,6 +152,11 @@ fn default_true() -> bool {
 }
 
 /// Public verification endpoint for cryptographically signed quantum flip receipts.
+#[enterprise_macros::enterprise_audited(
+    soc2 = "CC7.2",
+    tier = "public-verify",
+    description = "Offline & ledger-backed JWS flip receipt verification"
+)]
 #[post("/verify-receipt")]
 #[instrument(skip(req, pool))]
 pub async fn verify_receipt_endpoint(

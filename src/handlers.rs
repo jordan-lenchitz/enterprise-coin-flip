@@ -1,7 +1,6 @@
 use actix_web::{get, post, web, HttpRequest, HttpResponse, Responder, http::header};
 use actix_web_httpauth::extractors::basic::BasicAuth;
 use prometheus::{Encoder, TextEncoder, IntCounter, IntCounterVec, register_int_counter, register_int_counter_vec};
-use lazy_static::lazy_static;
 use serde::Serialize;
 use sqlx::Row;
 use std::env;
@@ -20,13 +19,49 @@ const ENV_SIMULATOR: &str = "Pure-Rust Fallback State Vector Simulator";
 const ENV_IONQ_QPU: &str = "IonQ Aria Physical QPU ($12.42 Flat Fee)";
 const ENV_TIMEOUT_FALLBACK: &str = "Timeout/Fallback Simulator";
 
-lazy_static! {
-    pub static ref FLIP_REQUESTS: IntCounter = 
-        register_int_counter!("flip_requests_total", "Total number of coin flip requests").unwrap();
-    pub static ref FLIP_SUCCESSES: IntCounterVec = 
-        register_int_counter_vec!("flip_successes_total", "Total number of successful coin flips", &["environment"]).unwrap();
-    pub static ref SIMULATOR_RUNS: IntCounter = 
-        register_int_counter!("simulator_runs_total", "Total number of local simulator runs").unwrap();
+pub static FLIP_REQUESTS: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!("flip_requests_total", "Total number of coin flip requests").unwrap()
+});
+pub static FLIP_SUCCESSES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "flip_successes_total",
+        "Total number of successful coin flips",
+        &["environment"]
+    )
+    .unwrap()
+});
+pub static SIMULATOR_RUNS: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!("simulator_runs_total", "Total number of local simulator runs").unwrap()
+});
+
+#[derive(Debug, Clone, Default)]
+pub struct AppConfig {
+    pub ionq_api_key: Option<String>,
+}
+
+impl AppConfig {
+    pub fn from_env() -> Self {
+        let ionq_api_key = env::var("IONQ_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        Self { ionq_api_key }
+    }
+
+    pub fn simulator_only() -> Self {
+        Self { ionq_api_key: None }
+    }
+
+    pub fn has_ionq_key(&self) -> bool {
+        self.ionq_api_key.as_deref().is_some_and(|k| !k.is_empty())
+    }
+}
+
+fn resolve_ionq_key(config: Option<&web::Data<AppConfig>>) -> Option<String> {
+    match config {
+        Some(cfg) => cfg.ionq_api_key.clone(),
+        None => AppConfig::from_env().ionq_api_key,
+    }
 }
 
 fn http_client() -> &'static reqwest::Client {
@@ -41,23 +76,36 @@ fn http_client() -> &'static reqwest::Client {
 }
 
 pub async fn run_quantum_flip() -> (u8, String) {
-    let (bit, env) = run_quantum_flip_inner(true).await;
+    let key = AppConfig::from_env().ionq_api_key;
+    let (bit, env) = run_quantum_flip_inner(true, key.as_deref()).await;
+    (bit, env.to_string())
+}
+
+pub async fn run_quantum_flip_with_config(
+    allow_hardware_qpu: bool,
+    config: &AppConfig,
+) -> (u8, String) {
+    let (bit, env) = run_quantum_flip_inner(allow_hardware_qpu, config.ionq_api_key.as_deref()).await;
     (bit, env.to_string())
 }
 
 pub async fn run_quantum_flip_with_policy(allow_hardware_qpu: bool) -> (u8, String) {
-    let (bit, env) = run_quantum_flip_inner(allow_hardware_qpu).await;
+    let key = AppConfig::from_env().ionq_api_key;
+    let (bit, env) = run_quantum_flip_inner(allow_hardware_qpu, key.as_deref()).await;
     (bit, env.to_string())
 }
 
-async fn run_quantum_flip_inner(allow_hardware_qpu: bool) -> (u8, &'static str) {
+async fn run_quantum_flip_inner(
+    allow_hardware_qpu: bool,
+    ionq_key: Option<&str>,
+) -> (u8, &'static str) {
     if !allow_hardware_qpu {
         info!("ABAC policy restricted principal to local simulator tier ($0.00 cost-control).");
         SIMULATOR_RUNS.inc();
         return (quantum_simulator::simulate_coin_flip(), ENV_SIMULATOR);
     }
 
-    let ionq_key = env::var("IONQ_API_KEY").unwrap_or_default();
+    let ionq_key = ionq_key.unwrap_or_default();
     if ionq_key.is_empty() {
         warn!("No IONQ_API_KEY found. Falling back to local pure-Rust simulator.");
         SIMULATOR_RUNS.inc();
@@ -293,11 +341,12 @@ fn render_ui_html(ionq_configured: bool) -> String {
 }
 
 #[get("/")]
-pub async fn get_ui() -> impl Responder {
+pub async fn get_ui(config: Option<web::Data<AppConfig>>) -> impl Responder {
     static UI_HTML_IONQ: OnceLock<String> = OnceLock::new();
     static UI_HTML_SIM: OnceLock<String> = OnceLock::new();
 
-    let html = if env::var_os("IONQ_API_KEY").is_some() {
+    let ionq_configured = resolve_ionq_key(config.as_ref()).is_some();
+    let html = if ionq_configured {
         UI_HTML_IONQ.get_or_init(|| render_ui_html(true))
     } else {
         UI_HTML_SIM.get_or_init(|| render_ui_html(false))
@@ -330,9 +379,18 @@ pub async fn authenticate(auth: &BasicAuth, pool: &sqlx::PgPool) -> Option<(i32,
     }
 }
 
+#[enterprise_macros::enterprise_audited(
+    soc2 = "CC6.1",
+    tier = "qpu-gated",
+    description = "1-bit quantum entropy collapse with signed receipt"
+)]
 #[post("/flip")]
-#[instrument(skip(req, pool))]
-pub async fn flip_coin(req: HttpRequest, pool: web::Data<sqlx::PgPool>) -> impl Responder {
+#[instrument(skip(req, pool, config))]
+pub async fn flip_coin(
+    req: HttpRequest,
+    pool: web::Data<sqlx::PgPool>,
+    config: Option<web::Data<AppConfig>>,
+) -> impl Responder {
     FLIP_REQUESTS.inc();
 
     let principal = match iam::resolve_principal(&req, &pool).await {
@@ -435,7 +493,9 @@ pub async fn flip_coin(req: HttpRequest, pool: web::Data<sqlx::PgPool>) -> impl 
         "Flip request authorized for principal='{}' via {} (tier='{}')",
         principal.username, principal.auth_method, policy.policy_tier
     );
-    let (result_bit, environment) = run_quantum_flip_inner(policy.allow_hardware_qpu).await;
+    let ionq_key = resolve_ionq_key(config.as_ref());
+    let (result_bit, environment) =
+        run_quantum_flip_inner(policy.allow_hardware_qpu, ionq_key.as_deref()).await;
     let outcome = if result_bit == 1 { "HEADS" } else { "TAILS" };
     info!("Wave function collapsed: {} on {}", outcome, environment);
 
@@ -505,12 +565,18 @@ pub struct BatchRequest {
     pub count: usize,
 }
 
+#[enterprise_macros::enterprise_audited(
+    soc2 = "CC6.1",
+    tier = "batch-abac",
+    description = "Asynchronous batch quantum flip worker"
+)]
 #[post("/flip/batch")]
-#[instrument(skip(http_req, req, pool))]
+#[instrument(skip(http_req, req, pool, config))]
 pub async fn flip_coin_batch(
     http_req: HttpRequest,
     req: web::Json<BatchRequest>,
     pool: web::Data<sqlx::PgPool>,
+    config: Option<web::Data<AppConfig>>,
 ) -> impl Responder {
     let count = req.count;
     if count == 0 || count > 1000 {
@@ -573,13 +639,13 @@ pub async fn flip_coin_batch(
     let allow_hardware_qpu = policy.allow_hardware_qpu;
     let pool_clone = pool.get_ref().clone();
     let webhook_url_response = webhook_url.clone();
+    let ionq_key = resolve_ionq_key(config.as_ref()).unwrap_or_default();
 
     tokio::spawn(async move {
         info!(
             "Starting batch quantum flip worker for accountID={}, count={}, allow_hardware_qpu={}",
             account_id, count, allow_hardware_qpu
         );
-        let ionq_key = std::env::var("IONQ_API_KEY").unwrap_or_default();
         let mut environment = ENV_SIMULATOR;
         let mut results: Option<Vec<u8>> = None;
 

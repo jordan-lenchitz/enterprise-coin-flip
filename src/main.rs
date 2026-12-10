@@ -4,7 +4,9 @@
 //! 1-bit quantum entropy collapse via the IonQ Aria physical quantum processing unit (QPU)
 //! or falling back to a deterministic local pure-rust state vector simulator
 
-use enterprise_coin_flip::{handlers, iam, init_db, ledger, receipts, scim, telemetry};
+#![forbid(unsafe_code)]
+
+use enterprise_coin_flip::{audit, handlers, iam, init_db, ledger, receipts, scim, telemetry};
 
 use actix_web::{web, App, HttpServer};
 use std::env;
@@ -37,11 +39,13 @@ async fn main() -> std::io::Result<()> {
     info!("Starting Enterprise Quantum Coin Flip on {}", addr);
 
     let app_data = web::Data::new(pool);
+    let app_config = web::Data::new(handlers::AppConfig::from_env());
 
     HttpServer::new(move || {
         App::new()
             .wrap(TracingLogger::default())
             .app_data(app_data.clone())
+            .app_data(app_config.clone())
             .service(handlers::get_ui)
             .service(handlers::flip_coin)
             .service(handlers::flip_coin_batch)
@@ -58,6 +62,7 @@ async fn main() -> std::io::Result<()> {
             .service(scim::dispute_superposition)
             .service(ledger::verify_ledger_endpoint)
             .service(receipts::verify_receipt_endpoint)
+            .service(audit::compliance_matrix_endpoint)
             .service(handlers::get_metrics)
             .service(handlers::healthz)
             .service(handlers::readyz)
@@ -73,20 +78,22 @@ mod tests {
 
     #[actix_web::test]
     async fn test_run_quantum_flip_fallback() {
-        unsafe {
-            std::env::remove_var("IONQ_API_KEY");
-        }
-        let (bit, env) = enterprise_coin_flip::handlers::run_quantum_flip().await;
+        let cfg = enterprise_coin_flip::handlers::AppConfig::simulator_only();
+        let (bit, env) =
+            enterprise_coin_flip::handlers::run_quantum_flip_with_config(true, &cfg).await;
         assert!(bit == 0 || bit == 1);
         assert_eq!(env, "Pure-Rust Fallback State Vector Simulator");
     }
 
     #[actix_web::test]
     async fn test_get_ui() {
-        unsafe {
-            std::env::remove_var("IONQ_API_KEY");
-        }
-        let app = test::init_service(App::new().service(enterprise_coin_flip::handlers::get_ui)).await;
+        let cfg = web::Data::new(enterprise_coin_flip::handlers::AppConfig::simulator_only());
+        let app = test::init_service(
+            App::new()
+                .app_data(cfg)
+                .service(enterprise_coin_flip::handlers::get_ui),
+        )
+        .await;
         let req = test::TestRequest::get().uri("/").to_request();
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -133,11 +140,16 @@ mod tests {
 
     #[actix_web::test]
     async fn test_flip_success() {
-        unsafe {
-            std::env::remove_var("IONQ_API_KEY");
-        }
         let pool = get_test_pool().await;
-        let app = test::init_service(App::new().app_data(web::Data::new(pool)).service(enterprise_coin_flip::handlers::flip_coin)).await;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool))
+                .app_data(web::Data::new(
+                    enterprise_coin_flip::handlers::AppConfig::simulator_only(),
+                ))
+                .service(enterprise_coin_flip::handlers::flip_coin),
+        )
+        .await;
         let req = test::TestRequest::post()
             .uri("/flip")
             .insert_header((
@@ -189,13 +201,13 @@ mod tests {
 
     #[actix_web::test]
     async fn test_oidc_rbac_abac_and_hardware_qpu_gate() {
-        unsafe {
-            std::env::remove_var("IONQ_API_KEY");
-        }
         let pool = get_test_pool().await;
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool))
+                .app_data(web::Data::new(
+                    enterprise_coin_flip::handlers::AppConfig::simulator_only(),
+                ))
                 .service(enterprise_coin_flip::iam::issue_demo_oidc_token)
                 .service(enterprise_coin_flip::handlers::flip_coin)
                 .service(enterprise_coin_flip::handlers::flip_coin_batch),
@@ -376,13 +388,13 @@ mod tests {
 
     #[actix_web::test]
     async fn test_cab_two_person_integrity_tail_risk_and_disputes() {
-        unsafe {
-            std::env::remove_var("IONQ_API_KEY");
-        }
         let pool = get_test_pool().await;
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(
+                    enterprise_coin_flip::handlers::AppConfig::simulator_only(),
+                ))
                 .service(enterprise_coin_flip::iam::issue_demo_oidc_token)
                 .service(enterprise_coin_flip::handlers::flip_coin)
                 .service(enterprise_coin_flip::scim::create_scim_user)
@@ -526,13 +538,13 @@ mod tests {
 
     #[actix_web::test]
     async fn test_flip_batch_bulk_ledger_insert_and_jwt_checks() {
-        unsafe {
-            std::env::remove_var("IONQ_API_KEY");
-        }
         let pool = get_test_pool().await;
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(
+                    enterprise_coin_flip::handlers::AppConfig::simulator_only(),
+                ))
                 .service(enterprise_coin_flip::iam::issue_demo_oidc_token)
                 .service(enterprise_coin_flip::handlers::flip_coin_batch)
                 .service(enterprise_coin_flip::scim::create_scim_user),
@@ -731,13 +743,13 @@ mod tests {
     #[actix_web::test]
     async fn test_signed_flip_receipts_commit_reveal_and_ledger_tamper_detection() {
         let _guard = LEDGER_TAMPER_TEST_LOCK.lock().await;
-        unsafe {
-            std::env::remove_var("IONQ_API_KEY");
-        }
         let pool = get_test_pool().await;
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(
+                    enterprise_coin_flip::handlers::AppConfig::simulator_only(),
+                ))
                 .service(enterprise_coin_flip::iam::issue_demo_oidc_token)
                 .service(enterprise_coin_flip::iam::jwks_endpoint)
                 .service(enterprise_coin_flip::handlers::flip_coin)
@@ -905,5 +917,42 @@ mod tests {
         assert_eq!(tampered_receipt_json["valid"], false);
         assert_eq!(tampered_receipt_json["signature_verified"], true);
         assert_eq!(tampered_receipt_json["ledger_anchored"], false);
+    }
+
+    #[actix_web::test]
+    async fn test_compliance_matrix_meta_endpoint() {
+        let app = test::init_service(
+            App::new().service(enterprise_coin_flip::audit::compliance_matrix_endpoint),
+        )
+        .await;
+        let req = test::TestRequest::get()
+            .uri("/meta/compliance-matrix")
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert!(resp.status().is_success());
+        assert_eq!(
+            resp.headers()
+                .get("X-Memory-Safety")
+                .and_then(|v| v.to_str().ok()),
+            Some("forbid(unsafe_code)")
+        );
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&test::read_body(resp).await).unwrap();
+        assert_eq!(body["memory_safety"], "#![forbid(unsafe_code)]");
+        assert_eq!(body["rust_edition"], "2024");
+        assert_eq!(body["total_audited_endpoints"], 5);
+
+        let paths: Vec<&str> = body["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["path"].as_str())
+            .collect();
+        assert!(paths.contains(&"/flip"));
+        assert!(paths.contains(&"/flip/batch"));
+        assert!(paths.contains(&"/verify-receipt"));
+        assert!(paths.contains(&"/ledger/verify"));
+        assert!(paths.contains(&"/governance/dispute-flip"));
     }
 }

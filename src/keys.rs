@@ -1,10 +1,20 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use openssl::bn::BigNum;
-use openssl::hash::MessageDigest;
-use openssl::pkey::{HasPublic, Id, PKey, Private, Public};
-use openssl::rsa::Rsa;
-use openssl::sign::{Signer, Verifier};
+use ed25519_dalek::{
+    pkcs8::DecodePrivateKey as _, Signature as Ed25519Signature, SigningKey as Ed25519SigningKey,
+    VerifyingKey as Ed25519VerifyingKey,
+};
+use rand::rngs::OsRng;
+use rsa::{
+    pkcs1::DecodeRsaPrivateKey as _,
+    pkcs1v15::{
+        Signature as RsaSignature, SigningKey as RsaSigningKey, VerifyingKey as RsaVerifyingKey,
+    },
+    traits::PublicKeyParts as _,
+    BigUint, RsaPrivateKey, RsaPublicKey,
+};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use signature::{SignatureEncoding as _, Signer as _, Verifier as _};
 use std::env;
 use std::sync::OnceLock;
 use tracing::{info, warn};
@@ -75,12 +85,20 @@ pub struct JwkSet {
     pub keys: Vec<Jwk>,
 }
 
+/// Pure-Rust asymmetric public key reconstructed from an RFC 7517 / RFC 8037 JWK.
+pub enum PublicVerifyKey {
+    Ed25519(Ed25519VerifyingKey),
+    Rsa(RsaVerifyingKey<Sha256>),
+}
+
 pub struct KeyRing {
-    ed25519_key: PKey<Private>,
+    ed25519_key: Ed25519SigningKey,
+    ed25519_verifying_key: Ed25519VerifyingKey,
     ed25519_kid: String,
     ed25519_jwt_header_b64: String,
     ed25519_receipt_header_b64: String,
-    rsa_key: PKey<Private>,
+    rsa_signing_key: RsaSigningKey<Sha256>,
+    rsa_verifying_key: RsaVerifyingKey<Sha256>,
     rsa_kid: String,
     rsa_jwt_header_b64: String,
     rsa_receipt_header_b64: String,
@@ -101,53 +119,56 @@ fn normalize_pem_env(raw: &str) -> String {
     raw.replace("\\n", "\n")
 }
 
-fn load_or_generate_ed25519() -> PKey<Private> {
+fn load_or_generate_ed25519() -> Ed25519SigningKey {
     if let Ok(raw_pem) = env::var("OIDC_ED25519_PRIVATE_KEY_PEM") {
         let trimmed = raw_pem.trim();
         if !trimmed.is_empty() {
             let pem = normalize_pem_env(trimmed);
-            match PKey::private_key_from_pem(pem.as_bytes()) {
-                Ok(pkey) if pkey.id() == Id::ED25519 => {
+            match Ed25519SigningKey::from_pkcs8_pem(&pem) {
+                Ok(key) => {
                     info!("Loaded persistent Ed25519 signing key from OIDC_ED25519_PRIVATE_KEY_PEM");
-                    return pkey;
-                }
-                Ok(_) => {
-                    warn!("OIDC_ED25519_PRIVATE_KEY_PEM is not an Ed25519 key; generating ephemeral Ed25519 keypair");
+                    return key;
                 }
                 Err(e) => {
-                    warn!("Failed to parse OIDC_ED25519_PRIVATE_KEY_PEM ({}); generating ephemeral Ed25519 keypair", e);
+                    warn!(
+                        "Failed to parse OIDC_ED25519_PRIVATE_KEY_PEM ({}); generating ephemeral Ed25519 keypair",
+                        e
+                    );
                 }
             }
         }
     }
 
-    info!("Generating ephemeral Ed25519 keypair for asymmetric EdDSA signing");
-    PKey::generate_ed25519().expect("OpenSSL Ed25519 keygen failed")
+    info!("Generating ephemeral Ed25519 keypair for asymmetric EdDSA signing (pure-Rust)");
+    Ed25519SigningKey::generate(&mut OsRng)
 }
 
-fn load_or_generate_rsa() -> PKey<Private> {
+fn load_or_generate_rsa() -> RsaPrivateKey {
     if let Ok(raw_pem) = env::var("OIDC_RSA_PRIVATE_KEY_PEM") {
         let trimmed = raw_pem.trim();
         if !trimmed.is_empty() {
             let pem = normalize_pem_env(trimmed);
-            match PKey::private_key_from_pem(pem.as_bytes()) {
-                Ok(pkey) if pkey.id() == Id::RSA => {
-                    info!("Loaded persistent RSA signing key from OIDC_RSA_PRIVATE_KEY_PEM");
-                    return pkey;
-                }
-                Ok(_) => {
-                    warn!("OIDC_RSA_PRIVATE_KEY_PEM is not an RSA key; generating ephemeral RSA-2048 keypair");
+            if let Ok(key) = RsaPrivateKey::from_pkcs8_pem(&pem) {
+                info!("Loaded persistent PKCS#8 RSA signing key from OIDC_RSA_PRIVATE_KEY_PEM");
+                return key;
+            }
+            match RsaPrivateKey::from_pkcs1_pem(&pem) {
+                Ok(key) => {
+                    info!("Loaded persistent PKCS#1 RSA signing key from OIDC_RSA_PRIVATE_KEY_PEM");
+                    return key;
                 }
                 Err(e) => {
-                    warn!("Failed to parse OIDC_RSA_PRIVATE_KEY_PEM ({}); generating ephemeral RSA-2048 keypair", e);
+                    warn!(
+                        "Failed to parse OIDC_RSA_PRIVATE_KEY_PEM ({}); generating ephemeral RSA-2048 keypair",
+                        e
+                    );
                 }
             }
         }
     }
 
-    info!("Generating ephemeral RSA-2048 keypair for asymmetric RS256 signing");
-    let rsa = Rsa::generate(2048).expect("OpenSSL RSA-2048 keygen failed");
-    PKey::from_rsa(rsa).expect("OpenSSL PKey::from_rsa failed")
+    info!("Generating ephemeral RSA-2048 keypair for asymmetric RS256 signing (pure-Rust)");
+    RsaPrivateKey::new(&mut OsRng, 2048).expect("Pure-Rust RSA-2048 keygen failed")
 }
 
 impl KeyRing {
@@ -158,21 +179,20 @@ impl KeyRing {
 
     fn init() -> Self {
         let ed25519_key = load_or_generate_ed25519();
+        let ed25519_verifying_key = ed25519_key.verifying_key();
         let ed25519_kid = env::var("OIDC_ED25519_KID")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_ED25519_KID.to_string());
 
-        let raw_pub = ed25519_key
-            .raw_public_key()
-            .expect("Ed25519 raw public key extraction failed");
+        let raw_pub = ed25519_verifying_key.to_bytes();
         let ed25519_jwk = Jwk {
             kty: "OKP".to_string(),
             key_use: "sig".to_string(),
             alg: SigningAlg::EdDsa.as_str().to_string(),
             kid: ed25519_kid.clone(),
             crv: Some("Ed25519".to_string()),
-            x: Some(URL_SAFE_NO_PAD.encode(&raw_pub)),
+            x: Some(URL_SAFE_NO_PAD.encode(raw_pub)),
             n: None,
             e: None,
         };
@@ -183,9 +203,8 @@ impl KeyRing {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_RSA_KID.to_string());
 
-        let rsa_ref = rsa_key.rsa().expect("RSA key extraction failed");
-        let n_bytes = rsa_ref.n().to_vec();
-        let e_bytes = rsa_ref.e().to_vec();
+        let n_bytes = rsa_key.n().to_bytes_be();
+        let e_bytes = rsa_key.e().to_bytes_be();
         let rsa_jwk = Jwk {
             kty: "RSA".to_string(),
             key_use: "sig".to_string(),
@@ -196,6 +215,10 @@ impl KeyRing {
             n: Some(URL_SAFE_NO_PAD.encode(&n_bytes)),
             e: Some(URL_SAFE_NO_PAD.encode(&e_bytes)),
         };
+
+        let rsa_public_key = RsaPublicKey::from(&rsa_key);
+        let rsa_signing_key = RsaSigningKey::<Sha256>::new(rsa_key);
+        let rsa_verifying_key = RsaVerifyingKey::<Sha256>::new(rsa_public_key);
 
         let ed25519_jwt_header_b64 =
             encode_jws_header_b64(SigningAlg::EdDsa, JWT_TYP_ACCESS_TOKEN, &ed25519_kid);
@@ -211,10 +234,12 @@ impl KeyRing {
 
         Self {
             ed25519_key,
+            ed25519_verifying_key,
             ed25519_kid,
             ed25519_jwt_header_b64,
             ed25519_receipt_header_b64,
-            rsa_key,
+            rsa_signing_key,
+            rsa_verifying_key,
             rsa_kid,
             rsa_jwt_header_b64,
             rsa_receipt_header_b64,
@@ -276,43 +301,22 @@ impl KeyRing {
             SigningAlg::EdDsa => 86,
             SigningAlg::Rs256 => 342,
         };
-        let mut out = String::with_capacity(header_b64.len() + 1 + payload_b64_len + 1 + sig_b64_len);
+        let mut out =
+            String::with_capacity(header_b64.len() + 1 + payload_b64_len + 1 + sig_b64_len);
         out.push_str(header_b64);
         out.push('.');
         URL_SAFE_NO_PAD.encode_string(payload_bytes, &mut out);
 
         match alg {
             SigningAlg::EdDsa => {
-                let mut signer = Signer::new_without_digest(&self.ed25519_key)
-                    .map_err(|e| format!("Failed to initialize Ed25519 signer: {}", e))?;
-                let mut sig_buf = [0u8; 64];
-                let sig_len = signer
-                    .sign_oneshot(&mut sig_buf, out.as_bytes())
-                    .map_err(|e| format!("Ed25519 signing failed: {}", e))?;
+                let sig = self.ed25519_key.sign(out.as_bytes());
                 out.push('.');
-                URL_SAFE_NO_PAD.encode_string(&sig_buf[..sig_len], &mut out);
+                URL_SAFE_NO_PAD.encode_string(sig.to_bytes(), &mut out);
             }
             SigningAlg::Rs256 => {
-                let mut signer = Signer::new(MessageDigest::sha256(), &self.rsa_key)
-                    .map_err(|e| format!("Failed to initialize RS256 signer: {}", e))?;
-                signer
-                    .update(out.as_bytes())
-                    .map_err(|e| format!("RS256 signer update failed: {}", e))?;
-                let key_size = self.rsa_key.size();
-                if key_size <= 256 {
-                    let mut sig_buf = [0u8; 256];
-                    let sig_len = signer
-                        .sign(&mut sig_buf)
-                        .map_err(|e| format!("RS256 signing failed: {}", e))?;
-                    out.push('.');
-                    URL_SAFE_NO_PAD.encode_string(&sig_buf[..sig_len], &mut out);
-                } else {
-                    let signature = signer
-                        .sign_to_vec()
-                        .map_err(|e| format!("RS256 signing failed: {}", e))?;
-                    out.push('.');
-                    URL_SAFE_NO_PAD.encode_string(&signature, &mut out);
-                }
+                let sig = self.rsa_signing_key.sign(out.as_bytes());
+                out.push('.');
+                URL_SAFE_NO_PAD.encode_string(sig.to_bytes(), &mut out);
             }
         }
 
@@ -351,10 +355,10 @@ impl KeyRing {
         let signing_input = &token.as_bytes()[..header_b64.len() + 1 + payload_b64.len()];
         match header_alg {
             SigningAlg::EdDsa => {
-                verify_jws_signature(&self.ed25519_key, header_alg, signing_input, sig_b64)?
+                verify_ed25519_signature(&self.ed25519_verifying_key, signing_input, sig_b64)?
             }
             SigningAlg::Rs256 => {
-                verify_jws_signature(&self.rsa_key, header_alg, signing_input, sig_b64)?
+                verify_rsa_signature(&self.rsa_verifying_key, signing_input, sig_b64)?
             }
         }
 
@@ -366,8 +370,8 @@ impl KeyRing {
     }
 }
 
-/// Reconstructs an OpenSSL public key directly from an RFC 7517 / RFC 8037 JWK.
-pub fn public_key_from_jwk(jwk: &Jwk) -> Result<(SigningAlg, PKey<Public>), String> {
+/// Reconstructs a pure-Rust public verifying key directly from an RFC 7517 / RFC 8037 JWK.
+pub fn public_key_from_jwk(jwk: &Jwk) -> Result<(SigningAlg, PublicVerifyKey), String> {
     match jwk.kty.as_str() {
         "OKP" => {
             if jwk.crv.as_deref() != Some("Ed25519") {
@@ -380,9 +384,12 @@ pub fn public_key_from_jwk(jwk: &Jwk) -> Result<(SigningAlg, PKey<Public>), Stri
             let x_bytes = URL_SAFE_NO_PAD
                 .decode(x_b64)
                 .map_err(|_| "Malformed base64url in Ed25519 JWK 'x'".to_string())?;
-            let pkey = PKey::public_key_from_raw_bytes(&x_bytes, Id::ED25519)
+            let key_bytes: [u8; 32] = x_bytes
+                .try_into()
+                .map_err(|_| "Invalid Ed25519 public key length; expected 32 bytes".to_string())?;
+            let vk = Ed25519VerifyingKey::from_bytes(&key_bytes)
                 .map_err(|e| format!("Invalid Ed25519 public key bytes: {}", e))?;
-            Ok((SigningAlg::EdDsa, pkey))
+            Ok((SigningAlg::EdDsa, PublicVerifyKey::Ed25519(vk)))
         }
         "RSA" => {
             let n_b64 = jwk
@@ -399,15 +406,14 @@ pub fn public_key_from_jwk(jwk: &Jwk) -> Result<(SigningAlg, PKey<Public>), Stri
             let e_bytes = URL_SAFE_NO_PAD
                 .decode(e_b64)
                 .map_err(|_| "Malformed base64url in RSA JWK 'e'".to_string())?;
-            let n = BigNum::from_slice(&n_bytes)
-                .map_err(|e| format!("Invalid RSA modulus BigNum: {}", e))?;
-            let e = BigNum::from_slice(&e_bytes)
-                .map_err(|e| format!("Invalid RSA exponent BigNum: {}", e))?;
-            let rsa = Rsa::from_public_components(n, e)
+            let n = BigUint::from_bytes_be(&n_bytes);
+            let e = BigUint::from_bytes_be(&e_bytes);
+            let pub_key = RsaPublicKey::new(n, e)
                 .map_err(|e| format!("Invalid RSA public components: {}", e))?;
-            let pkey = PKey::from_rsa(rsa)
-                .map_err(|e| format!("Failed to wrap RSA public key: {}", e))?;
-            Ok((SigningAlg::Rs256, pkey))
+            Ok((
+                SigningAlg::Rs256,
+                PublicVerifyKey::Rsa(RsaVerifyingKey::<Sha256>::new(pub_key)),
+            ))
         }
         other => Err(format!(
             "Unsupported JWK key type '{}'; only asymmetric OKP (Ed25519) and RSA are permitted",
@@ -423,10 +429,16 @@ fn parse_and_validate_jws<'a>(
     let (header_b64, payload_b64, sig_b64) = {
         let mut parts = token.split('.');
         match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(h), Some(p), Some(s), None) if !h.is_empty() && !p.is_empty() && !s.is_empty() => {
+            (Some(h), Some(p), Some(s), None)
+                if !h.is_empty() && !p.is_empty() && !s.is_empty() =>
+            {
                 (h, p, s)
             }
-            _ => return Err("Malformed JWS: expected 3 non-empty dot-separated segments".to_string()),
+            _ => {
+                return Err(
+                    "Malformed JWS: expected 3 non-empty dot-separated segments".to_string()
+                );
+            }
         }
     };
 
@@ -460,44 +472,34 @@ fn parse_and_validate_jws<'a>(
     Ok((header_b64, payload_b64, sig_b64, header, header_alg))
 }
 
-fn verify_jws_signature<T: HasPublic>(
-    pub_key: &PKey<T>,
-    header_alg: SigningAlg,
+fn verify_ed25519_signature(
+    verifying_key: &Ed25519VerifyingKey,
     signing_input: &[u8],
     sig_b64: &str,
 ) -> Result<(), String> {
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64)
         .map_err(|_| "Malformed JWS signature base64url".to_string())?;
+    let sig = Ed25519Signature::from_slice(&sig_bytes)
+        .map_err(|_| "Invalid EdDSA cryptographic signature".to_string())?;
+    verifying_key
+        .verify_strict(signing_input, &sig)
+        .map_err(|_| "Invalid EdDSA cryptographic signature".to_string())
+}
 
-    let valid = match header_alg {
-        SigningAlg::EdDsa => {
-            let mut verifier = Verifier::new_without_digest(pub_key)
-                .map_err(|e| format!("Failed to initialize Ed25519 verifier: {}", e))?;
-            verifier
-                .verify_oneshot(&sig_bytes, signing_input)
-                .map_err(|e| format!("Ed25519 verification error: {}", e))?
-        }
-        SigningAlg::Rs256 => {
-            let mut verifier = Verifier::new(MessageDigest::sha256(), pub_key)
-                .map_err(|e| format!("Failed to initialize RS256 verifier: {}", e))?;
-            verifier
-                .update(signing_input)
-                .map_err(|e| format!("RS256 verifier update error: {}", e))?;
-            verifier
-                .verify(&sig_bytes)
-                .map_err(|e| format!("RS256 verification error: {}", e))?
-        }
-    };
-
-    if !valid {
-        return Err(format!(
-            "Invalid {} cryptographic signature",
-            header_alg.as_str()
-        ));
-    }
-
-    Ok(())
+fn verify_rsa_signature(
+    verifying_key: &RsaVerifyingKey<Sha256>,
+    signing_input: &[u8],
+    sig_b64: &str,
+) -> Result<(), String> {
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| "Malformed JWS signature base64url".to_string())?;
+    let sig = RsaSignature::try_from(sig_bytes.as_slice())
+        .map_err(|_| "Invalid RS256 cryptographic signature".to_string())?;
+    verifying_key
+        .verify(signing_input, &sig)
+        .map_err(|_| "Invalid RS256 cryptographic signature".to_string())
 }
 
 /// Verifies a compact JWS strictly against a public `JwkSet` (used both locally and for offline/external JWKS).
@@ -518,7 +520,12 @@ pub fn verify_jws_with_jwks(
         jwks.keys
             .iter()
             .find(|k| k.alg == header_alg.as_str())
-            .ok_or_else(|| format!("No matching public JWK found for alg '{}'", header_alg.as_str()))?
+            .ok_or_else(|| {
+                format!(
+                    "No matching public JWK found for alg '{}'",
+                    header_alg.as_str()
+                )
+            })?
     };
 
     if jwk.alg != header_alg.as_str() {
@@ -536,7 +543,10 @@ pub fn verify_jws_with_jwks(
     }
 
     let signing_input = &token.as_bytes()[..header_b64.len() + 1 + payload_b64.len()];
-    verify_jws_signature(&pub_key, header_alg, signing_input, sig_b64)?;
+    match pub_key {
+        PublicVerifyKey::Ed25519(vk) => verify_ed25519_signature(&vk, signing_input, sig_b64)?,
+        PublicVerifyKey::Rsa(vk) => verify_rsa_signature(&vk, signing_input, sig_b64)?,
+    }
 
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(payload_b64)
@@ -561,6 +571,12 @@ mod tests {
                 assert_eq!(header.alg, alg.as_str());
                 assert_eq!(header.typ.as_deref(), Some(typ));
                 assert_eq!(decoded, payload);
+
+                // Also verify offline via JWKS reconstruction
+                let (jwks_header, jwks_decoded) =
+                    verify_jws_with_jwks(&token, ring.jwks_ref(), Some(typ)).unwrap();
+                assert_eq!(jwks_header.alg, alg.as_str());
+                assert_eq!(jwks_decoded, payload);
 
                 // Wrong expected typ must fail
                 assert!(ring.verify_jws(&token, Some("wrong+typ")).is_err());

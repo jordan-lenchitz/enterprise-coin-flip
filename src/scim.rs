@@ -872,6 +872,11 @@ pub struct SuperpositionDisputeRequest {
 }
 
 /// Change Advisory Board (CAB) 50/50 Superposition Dispute & Eigenstate Recount Endpoint.
+#[enterprise_macros::enterprise_audited(
+    soc2 = "CC8.1",
+    tier = "cab-governance",
+    description = "Formal superposition dispute & CAB audit filing"
+)]
 #[post("/governance/dispute-flip")]
 #[instrument(skip(req, body, pool))]
 pub async fn dispute_superposition(

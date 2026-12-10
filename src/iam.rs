@@ -1,11 +1,10 @@
 use actix_web::{get, post, web, HttpRequest, HttpResponse, Responder};
 use base64::Engine as _;
-use lazy_static::lazy_static;
 use prometheus::{register_int_counter_vec, IntCounterVec};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::env;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tracing::{info, instrument, warn};
@@ -15,32 +14,38 @@ use crate::keys::{
     verify_jws_with_jwks, JwkSet, KeyRing, SigningAlg, JWT_TYP_ACCESS_TOKEN, JWT_TYP_FLIP_RECEIPT,
 };
 
-lazy_static! {
-    pub static ref IAM_AUTHN_TOTAL: IntCounterVec = register_int_counter_vec!(
+pub static IAM_AUTHN_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
         "iam_authn_requests_total",
         "Total authentication attempts by method, identity provider issuer, and outcome",
         &["method", "issuer", "outcome"]
     )
-    .unwrap();
-    pub static ref IAM_AUTHZ_DECISIONS: IntCounterVec = register_int_counter_vec!(
+    .unwrap()
+});
+pub static IAM_AUTHZ_DECISIONS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
         "iam_authz_decisions_total",
         "Total RBAC and ABAC authorization policy decisions",
         &["policy_layer", "decision", "reason"]
     )
-    .unwrap();
-    pub static ref SCIM_EVENTS_TOTAL: IntCounterVec = register_int_counter_vec!(
+    .unwrap()
+});
+pub static SCIM_EVENTS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
         "scim_provisioning_events_total",
         "Total SCIM 2.0 lifecycle management provisioning events (Joiner, Mover, Leaver)",
         &["operation", "lifecycle_stage"]
     )
-    .unwrap();
-    pub static ref OIG_CERTIFICATIONS_TOTAL: IntCounterVec = register_int_counter_vec!(
+    .unwrap()
+});
+pub static OIG_CERTIFICATIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
         "governance_certifications_total",
         "Total Okta Identity Governance (OIG) access review certification decisions",
         &["decision"]
     )
-    .unwrap();
-}
+    .unwrap()
+});
 
 pub const DEFAULT_OKTA_ISSUER: &str = "https://jordanlenchitz.okta.com/oauth2/default";
 pub const DEFAULT_AUTH0_ISSUER: &str = "https://identity.jordanlenchitz.com/";

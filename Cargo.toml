@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "enterprise-macros"]
+resolver = "3"
+
 [package]
 name = "enterprise-coin-flip"
 version = "0.1.0"
@@ -9,19 +13,22 @@ actix-web = "4"
 actix-web-httpauth = "0.8"
 sha2 = "0.10"
 hex = "0.4"
-openssl = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "zeroize"] }
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+signature = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-reqwest = { version = "0.11", features = ["json"] }
+reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["full"] }
 rand = "0.8"
 base64 = "0.21"
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-native-tls", "postgres"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-actix-web = "0.7"
 prometheus = "0.13.3"
-lazy_static = "1.4.0"
+inventory = "0.3"
+enterprise-macros = { path = "enterprise-macros" }
 
 [profile.release]
 lto = "thin"

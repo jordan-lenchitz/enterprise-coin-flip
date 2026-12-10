@@ -45,7 +45,7 @@ jobs:
 
       - name: Run Tests
         run: |
-          cargo test --verbose
+          cargo test --workspace --verbose
 
       - name: Smoke-Test Benchmarks
         run: |

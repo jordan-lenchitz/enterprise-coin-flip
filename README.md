@@ -13,6 +13,9 @@ microservice that flips a coin using actual quantum math (via IonQ Aria) or loca
 - **scim 2.0 & governance** for workday joiner/mover/leaver provisioning, cost-center chargebacks on $12.42 flips, and quarterly access reviews (see [`docs/IAM_ARCHITECTURE.md`](docs/IAM_ARCHITECTURE.md))
 - **cloud-native** and fully ready for google cloud run deployment iff you chose
 - **restful api** interface with the usual openAPI docs
+- zero unsafe rust enforced at compile time with forbid(unsafe_code) across the entire cargo workspace on rust 1.100 (edition 2024), using std LazyLock instead of lazy_static
+- pure-rust crypto and tls with zero openssl or libssl dependencies (ed25519-dalek, rsa with zeroize, and rustls all the way down for both reqwest and sqlx, meaning a leaner docker image with no libssl3)
+- compile-time compliance matrix powered by the enterprise-macros workspace proc-macro crate, auto-registering audited routes at GET /meta/compliance-matrix with an X-Memory-Safety header
 
 ## howto
 ### get started
@@ -33,6 +36,11 @@ or mint an oidc bearer token first if basic auth feels beneath your title:
      -H "Content-Type: application/json" \
      -d '{"persona": "executive"}' | jq -r .access_token)
    curl -X POST http://localhost:8080/flip -H "Authorization: Bearer $TOKEN"
+   ```
+
+or inspect the compile-time soc 2 compliance matrix and memory-safety attestation:
+   ```bash
+   curl http://localhost:8080/meta/compliance-matrix | jq
    ```
 
 ### docker
