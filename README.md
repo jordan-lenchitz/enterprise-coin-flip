@@ -15,7 +15,8 @@ microservice that flips a coin using actual quantum math (via IonQ Aria) or loca
 - **restful api** interface with the usual openAPI docs
 - zero unsafe rust enforced at compile time with forbid(unsafe_code) across the entire cargo workspace on rust 1.100 (edition 2024), using std LazyLock instead of lazy_static
 - pure-rust crypto and tls with zero openssl or libssl dependencies (ed25519-dalek, rsa with zeroize, and rustls all the way down for both reqwest and sqlx, meaning a leaner docker image with no libssl3)
-- compile-time compliance matrix powered by the enterprise-macros workspace proc-macro crate, auto-registering audited routes at GET /meta/compliance-matrix with an X-Memory-Safety header
+- compile-time compliance matrix powered by the enterprise-macros workspace proc-macro crate, validating soc 2 trust services criteria codes at compile time and auto-registering audited routes at GET /meta/compliance-matrix with an X-Memory-Safety header
+- affine typestate qubit (`Qubit<Ground>` -> `Qubit<Superposition>` -> `CoinOutcome`) enforcing the quantum no-cloning theorem and single-measurement wave-function collapse at compile time via move semantics, alongside algebraic `PolicyDecision` sum types, constant-time stack `Sha257Digest`, and trait-driven hash-chain verification
 
 ## howto
 ### get started

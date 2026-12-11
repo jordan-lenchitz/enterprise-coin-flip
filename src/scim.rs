@@ -119,12 +119,10 @@ async fn authorize_scim_or_governance(
         .headers()
         .get(actix_web::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
+        && let Some(bearer) = auth_val.strip_prefix("Bearer ")
+        && bearer.trim() == expected_scim_token
     {
-        if let Some(bearer) = auth_val.strip_prefix("Bearer ") {
-            if bearer.trim() == expected_scim_token {
-                return Ok("okta-scim-connector".to_string());
-            }
-        }
+        return Ok("okta-scim-connector".to_string());
     }
 
     match resolve_principal(req, pool).await {

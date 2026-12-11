@@ -2,13 +2,52 @@ use actix_web::{post, web, HttpResponse, Responder};
 use prometheus::{register_int_counter_vec, IntCounterVec};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::error::Error;
+use std::fmt;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, instrument, warn};
 
 use crate::iam::DEFAULT_LOCAL_ISSUER;
-use crate::keys::{JwsHeader, KeyRing, SigningAlg, JWT_TYP_FLIP_RECEIPT};
+use crate::keys::{JwsHeader, KeyError, KeyRing, SigningAlg, JWT_TYP_FLIP_RECEIPT};
 use crate::ledger::{compute_commitment_hash, compute_ledger_entry_hash};
+
+/// Structured errors for signed flip receipt issuance and offline verification.
+#[derive(Debug)]
+pub enum ReceiptError {
+    Key(KeyError),
+    Serialization(String),
+    MalformedPayload(String),
+    CommitmentMismatch,
+}
+
+impl fmt::Display for ReceiptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Key(e) => write!(f, "{e}"),
+            Self::Serialization(e) => write!(f, "Failed to serialize flip receipt claims: {e}"),
+            Self::MalformedPayload(e) => write!(f, "Malformed flip receipt payload: {e}"),
+            Self::CommitmentMismatch => {
+                f.write_str("Commit-reveal commitment_hash mismatch inside receipt")
+            }
+        }
+    }
+}
+
+impl Error for ReceiptError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Key(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<KeyError> for ReceiptError {
+    fn from(err: KeyError) -> Self {
+        Self::Key(err)
+    }
+}
 
 pub static RECEIPTS_ISSUED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!(
@@ -73,7 +112,7 @@ pub fn issue_flip_receipt(
     prev_hash: &str,
     entry_hash: &str,
     client_nonce: Option<&str>,
-) -> Result<FlipReceipt, String> {
+) -> Result<FlipReceipt, ReceiptError> {
     let iat = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -99,7 +138,7 @@ pub fn issue_flip_receipt(
     };
 
     let payload_bytes = serde_json::to_vec(&claims)
-        .map_err(|e| format!("Failed to serialize flip receipt claims: {}", e))?;
+        .map_err(|e| ReceiptError::Serialization(e.to_string()))?;
     let ring = KeyRing::global();
     let token = ring.sign_jws(alg, JWT_TYP_FLIP_RECEIPT, &payload_bytes)?;
     let kid = ring.kid_for(alg).to_string();
@@ -123,17 +162,17 @@ pub fn issue_flip_receipt(
 /// Verifies a signed flip receipt JWS offline against the service's public JWKS.
 pub fn verify_flip_receipt_signature(
     token: &str,
-) -> Result<(JwsHeader, FlipReceiptClaims), String> {
+) -> Result<(JwsHeader, FlipReceiptClaims), ReceiptError> {
     let (header, payload_bytes) =
         KeyRing::global().verify_jws(token, Some(JWT_TYP_FLIP_RECEIPT))?;
     let claims: FlipReceiptClaims = serde_json::from_slice(&payload_bytes)
-        .map_err(|e| format!("Malformed flip receipt payload: {}", e))?;
+        .map_err(|e| ReceiptError::MalformedPayload(e.to_string()))?;
 
     if let Some(nonce) = claims.client_nonce.as_deref() {
         let expected_commitment =
             compute_commitment_hash(&claims.entry_hash, nonce, &claims.result);
         if claims.commitment_hash.as_deref() != Some(expected_commitment.as_str()) {
-            return Err("Commit-reveal commitment_hash mismatch inside receipt".to_string());
+            return Err(ReceiptError::CommitmentMismatch);
         }
     }
 
@@ -174,7 +213,7 @@ pub async fn verify_receipt_endpoint(
                 "valid": false,
                 "signature_verified": false,
                 "ledger_anchored": false,
-                "detail": reason
+                "detail": reason.to_string()
             }));
         }
     };

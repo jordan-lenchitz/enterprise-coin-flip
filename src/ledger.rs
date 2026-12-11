@@ -308,6 +308,160 @@ pub async fn append_audit_event(
     Ok(())
 }
 
+/// Trait unifying tamper-evident hash-chained PostgreSQL tables so chain verification
+/// is implemented once and monomorphized per table.
+trait HashChainedRow {
+    const CHAIN_LABEL: &'static str;
+    const REASON_BOTH: &'static str;
+    const REASON_BROKEN_LINK: &'static str;
+    const REASON_TAMPERED_PAYLOAD: &'static str;
+
+    fn id(&self) -> i32;
+    fn stored_prev_hash(&self) -> Option<&str>;
+    fn stored_entry_hash(&self) -> Option<&str>;
+    fn recompute_hash(&self, stored_prev: &str) -> String;
+}
+
+struct LedgerChainRow {
+    id: i32,
+    account_id: Option<i32>,
+    environment: String,
+    cost_canonical: String,
+    result: String,
+    prev_hash: Option<String>,
+    entry_hash: Option<String>,
+    client_nonce: Option<String>,
+}
+
+impl HashChainedRow for LedgerChainRow {
+    const CHAIN_LABEL: &'static str = "ledger";
+    const REASON_BOTH: &'static str =
+        "Broken chain link (prev_hash mismatch) AND row payload tampered (entry_hash mismatch)";
+    const REASON_BROKEN_LINK: &'static str =
+        "Broken chain link (prev_hash mismatch; prior row modified or deleted)";
+    const REASON_TAMPERED_PAYLOAD: &'static str =
+        "Row payload tampered (stored entry_hash does not match recomputed SHA-256 digest)";
+
+    fn id(&self) -> i32 {
+        self.id
+    }
+
+    fn stored_prev_hash(&self) -> Option<&str> {
+        self.prev_hash.as_deref()
+    }
+
+    fn stored_entry_hash(&self) -> Option<&str> {
+        self.entry_hash.as_deref()
+    }
+
+    fn recompute_hash(&self, stored_prev: &str) -> String {
+        compute_ledger_entry_hash(
+            stored_prev,
+            self.account_id,
+            &self.environment,
+            &self.cost_canonical,
+            &self.result,
+            self.client_nonce.as_deref(),
+        )
+    }
+}
+
+struct AuditChainRow {
+    id: i32,
+    account_id: Option<i32>,
+    actor: String,
+    event_type: String,
+    lifecycle_stage: String,
+    details: String,
+    prev_hash: Option<String>,
+    entry_hash: Option<String>,
+}
+
+impl HashChainedRow for AuditChainRow {
+    const CHAIN_LABEL: &'static str = "iam_audit_log";
+    const REASON_BOTH: &'static str = "Broken audit chain link AND payload tampered";
+    const REASON_BROKEN_LINK: &'static str =
+        "Broken audit chain link (prior audit row modified or deleted)";
+    const REASON_TAMPERED_PAYLOAD: &'static str = "Audit log payload tampered (entry_hash mismatch)";
+
+    fn id(&self) -> i32 {
+        self.id
+    }
+
+    fn stored_prev_hash(&self) -> Option<&str> {
+        self.prev_hash.as_deref()
+    }
+
+    fn stored_entry_hash(&self) -> Option<&str> {
+        self.entry_hash.as_deref()
+    }
+
+    fn recompute_hash(&self, stored_prev: &str) -> String {
+        compute_audit_entry_hash(
+            stored_prev,
+            self.account_id,
+            &self.actor,
+            &self.event_type,
+            &self.lifecycle_stage,
+            &self.details,
+        )
+    }
+}
+
+fn verify_chain_rows<R: HashChainedRow>(rows: &[R]) -> ChainVerificationSummary {
+    let mut expected_prev = GENESIS_HASH.to_string();
+    let mut verified_rows = 0usize;
+    let mut legacy_unhashed_rows = 0usize;
+    let mut tampered_entries = Vec::new();
+
+    for row in rows {
+        let Some(stored_entry_hash) = row.stored_entry_hash() else {
+            legacy_unhashed_rows += 1;
+            continue;
+        };
+
+        let stored_prev_hash = row.stored_prev_hash().unwrap_or_default();
+        let recomputed = row.recompute_hash(stored_prev_hash);
+
+        let prev_mismatch = stored_prev_hash != expected_prev;
+        let hash_mismatch = stored_entry_hash != recomputed;
+
+        if prev_mismatch || hash_mismatch {
+            let reason = match (prev_mismatch, hash_mismatch) {
+                (true, true) => R::REASON_BOTH,
+                (true, false) => R::REASON_BROKEN_LINK,
+                (false, true) => R::REASON_TAMPERED_PAYLOAD,
+                (false, false) => unreachable!(),
+            };
+            tampered_entries.push(TamperedEntry {
+                id: row.id(),
+                reason: reason.to_string(),
+                expected_prev_hash: expected_prev.clone(),
+                stored_prev_hash: stored_prev_hash.to_string(),
+                expected_entry_hash: recomputed,
+                stored_entry_hash: stored_entry_hash.to_string(),
+            });
+        } else {
+            verified_rows += 1;
+        }
+
+        expected_prev = stored_entry_hash.to_string();
+    }
+
+    let valid = tampered_entries.is_empty();
+    LEDGER_INTEGRITY_CHECKS
+        .with_label_values(&[R::CHAIN_LABEL, if valid { "verified" } else { "tampered" }])
+        .inc();
+
+    ChainVerificationSummary {
+        valid,
+        verified_rows,
+        legacy_unhashed_rows,
+        head_hash: expected_prev,
+        tampered_entries,
+    }
+}
+
 pub async fn verify_ledger_chain(pool: &sqlx::PgPool) -> Result<ChainVerificationSummary, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT id, account_id, environment, TO_CHAR(cost, 'FM999999990.0000') AS cost_canonical, \
@@ -317,72 +471,23 @@ pub async fn verify_ledger_chain(pool: &sqlx::PgPool) -> Result<ChainVerificatio
     .fetch_all(pool)
     .await?;
 
-    let mut expected_prev = GENESIS_HASH.to_string();
-    let mut verified_rows = 0usize;
-    let mut legacy_unhashed_rows = 0usize;
-    let mut tampered_entries = Vec::new();
+    let chain_rows: Vec<LedgerChainRow> = rows
+        .into_iter()
+        .map(|row| -> Result<LedgerChainRow, sqlx::Error> {
+            Ok(LedgerChainRow {
+                id: row.try_get("id")?,
+                account_id: row.try_get("account_id")?,
+                environment: row.try_get("environment")?,
+                cost_canonical: row.try_get("cost_canonical")?,
+                result: row.try_get("result")?,
+                prev_hash: row.try_get("prev_hash")?,
+                entry_hash: row.try_get("entry_hash")?,
+                client_nonce: row.try_get("client_nonce")?,
+            })
+        })
+        .collect::<Result<_, _>>()?;
 
-    for row in rows {
-        let id: i32 = row.try_get("id")?;
-        let stored_entry_hash: Option<String> = row.try_get("entry_hash")?;
-        let Some(stored_entry_hash) = stored_entry_hash else {
-            legacy_unhashed_rows += 1;
-            continue;
-        };
-
-        let stored_prev_hash: String = row.try_get::<Option<String>, _>("prev_hash")?.unwrap_or_default();
-        let account_id: Option<i32> = row.try_get("account_id")?;
-        let environment: String = row.try_get("environment")?;
-        let cost_canonical: String = row.try_get("cost_canonical")?;
-        let result: String = row.try_get("result")?;
-        let client_nonce: Option<String> = row.try_get("client_nonce")?;
-
-        let recomputed = compute_ledger_entry_hash(
-            &stored_prev_hash,
-            account_id,
-            &environment,
-            &cost_canonical,
-            &result,
-            client_nonce.as_deref(),
-        );
-
-        let prev_mismatch = stored_prev_hash != expected_prev;
-        let hash_mismatch = stored_entry_hash != recomputed;
-
-        if prev_mismatch || hash_mismatch {
-            let reason = match (prev_mismatch, hash_mismatch) {
-                (true, true) => "Broken chain link (prev_hash mismatch) AND row payload tampered (entry_hash mismatch)".to_string(),
-                (true, false) => "Broken chain link (prev_hash mismatch; prior row modified or deleted)".to_string(),
-                (false, true) => "Row payload tampered (stored entry_hash does not match recomputed SHA-256 digest)".to_string(),
-                (false, false) => unreachable!(),
-            };
-            tampered_entries.push(TamperedEntry {
-                id,
-                reason,
-                expected_prev_hash: expected_prev.clone(),
-                stored_prev_hash,
-                expected_entry_hash: recomputed,
-                stored_entry_hash: stored_entry_hash.clone(),
-            });
-        } else {
-            verified_rows += 1;
-        }
-
-        expected_prev = stored_entry_hash;
-    }
-
-    let valid = tampered_entries.is_empty();
-    LEDGER_INTEGRITY_CHECKS
-        .with_label_values(&["ledger", if valid { "verified" } else { "tampered" }])
-        .inc();
-
-    Ok(ChainVerificationSummary {
-        valid,
-        verified_rows,
-        legacy_unhashed_rows,
-        head_hash: expected_prev,
-        tampered_entries,
-    })
+    Ok(verify_chain_rows(&chain_rows))
 }
 
 pub async fn verify_audit_chain(pool: &sqlx::PgPool) -> Result<ChainVerificationSummary, sqlx::Error> {
@@ -393,72 +498,23 @@ pub async fn verify_audit_chain(pool: &sqlx::PgPool) -> Result<ChainVerification
     .fetch_all(pool)
     .await?;
 
-    let mut expected_prev = GENESIS_HASH.to_string();
-    let mut verified_rows = 0usize;
-    let mut legacy_unhashed_rows = 0usize;
-    let mut tampered_entries = Vec::new();
+    let chain_rows: Vec<AuditChainRow> = rows
+        .into_iter()
+        .map(|row| -> Result<AuditChainRow, sqlx::Error> {
+            Ok(AuditChainRow {
+                id: row.try_get("id")?,
+                account_id: row.try_get("account_id")?,
+                actor: row.try_get("actor")?,
+                event_type: row.try_get("event_type")?,
+                lifecycle_stage: row.try_get("lifecycle_stage")?,
+                details: row.try_get("details")?,
+                prev_hash: row.try_get("prev_hash")?,
+                entry_hash: row.try_get("entry_hash")?,
+            })
+        })
+        .collect::<Result<_, _>>()?;
 
-    for row in rows {
-        let id: i32 = row.try_get("id")?;
-        let stored_entry_hash: Option<String> = row.try_get("entry_hash")?;
-        let Some(stored_entry_hash) = stored_entry_hash else {
-            legacy_unhashed_rows += 1;
-            continue;
-        };
-
-        let stored_prev_hash: String = row.try_get::<Option<String>, _>("prev_hash")?.unwrap_or_default();
-        let account_id: Option<i32> = row.try_get("account_id")?;
-        let actor: String = row.try_get("actor")?;
-        let event_type: String = row.try_get("event_type")?;
-        let lifecycle_stage: String = row.try_get("lifecycle_stage")?;
-        let details: String = row.try_get("details")?;
-
-        let recomputed = compute_audit_entry_hash(
-            &stored_prev_hash,
-            account_id,
-            &actor,
-            &event_type,
-            &lifecycle_stage,
-            &details,
-        );
-
-        let prev_mismatch = stored_prev_hash != expected_prev;
-        let hash_mismatch = stored_entry_hash != recomputed;
-
-        if prev_mismatch || hash_mismatch {
-            let reason = match (prev_mismatch, hash_mismatch) {
-                (true, true) => "Broken audit chain link AND payload tampered".to_string(),
-                (true, false) => "Broken audit chain link (prior audit row modified or deleted)".to_string(),
-                (false, true) => "Audit log payload tampered (entry_hash mismatch)".to_string(),
-                (false, false) => unreachable!(),
-            };
-            tampered_entries.push(TamperedEntry {
-                id,
-                reason,
-                expected_prev_hash: expected_prev.clone(),
-                stored_prev_hash,
-                expected_entry_hash: recomputed,
-                stored_entry_hash: stored_entry_hash.clone(),
-            });
-        } else {
-            verified_rows += 1;
-        }
-
-        expected_prev = stored_entry_hash;
-    }
-
-    let valid = tampered_entries.is_empty();
-    LEDGER_INTEGRITY_CHECKS
-        .with_label_values(&["iam_audit_log", if valid { "verified" } else { "tampered" }])
-        .inc();
-
-    Ok(ChainVerificationSummary {
-        valid,
-        verified_rows,
-        legacy_unhashed_rows,
-        head_hash: expected_prev,
-        tampered_entries,
-    })
+    Ok(verify_chain_rows(&chain_rows))
 }
 
 /// Public cryptographic audit endpoint verifying both `ledger` and `iam_audit_log` hash chains.

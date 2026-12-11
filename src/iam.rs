@@ -1,17 +1,20 @@
-use actix_web::{get, post, web, HttpRequest, HttpResponse, Responder};
+use actix_web::{get, http::header, http::StatusCode, post, web, HttpRequest, HttpResponse, Responder, ResponseError};
 use base64::Engine as _;
 use prometheus::{register_int_counter_vec, IntCounterVec};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::env;
+use std::error::Error;
+use std::fmt;
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tracing::{info, instrument, warn};
 
-use crate::crypto::calculate_sha257sum;
+use crate::crypto::sha257sum_digest;
 use crate::keys::{
-    verify_jws_with_jwks, JwkSet, KeyRing, SigningAlg, JWT_TYP_ACCESS_TOKEN, JWT_TYP_FLIP_RECEIPT,
+    verify_jws_with_jwks, JwkSet, KeyError, KeyRing, SigningAlg, JWT_TYP_ACCESS_TOKEN,
+    JWT_TYP_FLIP_RECEIPT,
 };
 
 pub static IAM_AUTHN_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
@@ -118,6 +121,94 @@ impl AuthenticatedPrincipal {
     }
 }
 
+/// Structured errors produced while validating OIDC JWTs and remote JWKS.
+#[derive(Debug)]
+pub enum JwtError {
+    Key(KeyError),
+    InvalidClaims(String),
+    Expired,
+    UntrustedIssuer(String),
+    InvalidAudience {
+        found: String,
+        expected: &'static str,
+    },
+    InvalidTyp(String),
+    RemoteJwksFetch(String),
+}
+
+impl fmt::Display for JwtError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Key(e) => write!(f, "{e}"),
+            Self::InvalidClaims(e) => write!(f, "Invalid OIDC claims schema: {e}"),
+            Self::Expired => f.write_str("OIDC access token has expired (exp <= now)"),
+            Self::UntrustedIssuer(iss) => write!(f, "Untrusted OIDC issuer: {iss}"),
+            Self::InvalidAudience { found, expected } => {
+                write!(f, "Invalid OIDC audience '{found}'; expected '{expected}'")
+            }
+            Self::InvalidTyp(typ) => {
+                write!(f, "Invalid JWT 'typ' header '{typ}'; expected 'JWT' or 'at+jwt'")
+            }
+            Self::RemoteJwksFetch(e) => f.write_str(e),
+        }
+    }
+}
+
+impl Error for JwtError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Key(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<KeyError> for JwtError {
+    fn from(err: KeyError) -> Self {
+        Self::Key(err)
+    }
+}
+
+/// Authorized execution tier, making the illegal state `(denied, allow_hardware_qpu = true)`
+/// unrepresentable at the type level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionTier {
+    HardwareQpu { cost_center: String },
+    SimulatorOnly,
+}
+
+impl ExecutionTier {
+    #[inline]
+    #[must_use]
+    pub const fn allow_hardware_qpu(&self) -> bool {
+        matches!(self, Self::HardwareQpu { .. })
+    }
+
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::HardwareQpu { cost_center } => {
+                format!("Hardware-QPU-Authorized (cost_center={cost_center})")
+            }
+            Self::SimulatorOnly => "Simulator-Only (ABAC Cost-Control Tier)".to_string(),
+        }
+    }
+}
+
+/// Algebraic RBAC + ABAC + CAB authorization decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyDecision {
+    Allow {
+        tier: ExecutionTier,
+        effective_max_batch: usize,
+    },
+    Deny {
+        policy_tier: &'static str,
+        reason: String,
+        effective_max_batch: usize,
+    },
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PolicyEvaluation {
     pub allowed: bool,
@@ -125,6 +216,34 @@ pub struct PolicyEvaluation {
     pub policy_tier: String,
     pub decision_reason: String,
     pub effective_max_batch: usize,
+}
+
+impl From<PolicyDecision> for PolicyEvaluation {
+    fn from(decision: PolicyDecision) -> Self {
+        match decision {
+            PolicyDecision::Allow {
+                tier,
+                effective_max_batch,
+            } => Self {
+                allowed: true,
+                allow_hardware_qpu: tier.allow_hardware_qpu(),
+                policy_tier: tier.label(),
+                decision_reason: "Authorized via Hybrid RBAC+ABAC policy engine".to_string(),
+                effective_max_batch,
+            },
+            PolicyDecision::Deny {
+                policy_tier,
+                reason,
+                effective_max_batch,
+            } => Self {
+                allowed: false,
+                allow_hardware_qpu: false,
+                policy_tier: policy_tier.to_string(),
+                decision_reason: reason,
+                effective_max_batch,
+            },
+        }
+    }
 }
 
 fn custom_oidc_issuer() -> &'static str {
@@ -158,7 +277,7 @@ fn jwks_http_client() -> &'static reqwest::Client {
     })
 }
 
-async fn fetch_remote_jwks(uri: &str) -> Result<JwkSet, String> {
+async fn fetch_remote_jwks(uri: &str) -> Result<JwkSet, JwtError> {
     const TTL: Duration = Duration::from_secs(300);
 
     {
@@ -174,12 +293,13 @@ async fn fetch_remote_jwks(uri: &str) -> Result<JwkSet, String> {
         .get(uri)
         .send()
         .await
-        .map_err(|e| format!("Failed to fetch remote JWKS from '{}': {}", uri, e))?;
+        .map_err(|e| {
+            JwtError::RemoteJwksFetch(format!("Failed to fetch remote JWKS from '{uri}': {e}"))
+        })?;
 
-    let jwks: JwkSet = resp
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse remote JWKS JSON: {}", e))?;
+    let jwks: JwkSet = resp.json().await.map_err(|e| {
+        JwtError::RemoteJwksFetch(format!("Failed to parse remote JWKS JSON: {e}"))
+    })?;
 
     let mut guard = remote_jwks_cache().write().await;
     *guard = Some(CachedJwks {
@@ -202,9 +322,9 @@ pub fn mint_jwt_with_alg(claims: &OidcClaims, alg: SigningAlg) -> String {
         .expect("Asymmetric JWT signing failed")
 }
 
-fn validate_oidc_claims(payload_bytes: &[u8]) -> Result<OidcClaims, String> {
+fn validate_oidc_claims(payload_bytes: &[u8]) -> Result<OidcClaims, JwtError> {
     let claims: OidcClaims = serde_json::from_slice(payload_bytes)
-        .map_err(|e| format!("Invalid OIDC claims schema: {}", e))?;
+        .map_err(|e| JwtError::InvalidClaims(e.to_string()))?;
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -212,7 +332,7 @@ fn validate_oidc_claims(payload_bytes: &[u8]) -> Result<OidcClaims, String> {
         .as_secs();
 
     if claims.exp <= now {
-        return Err("OIDC access token has expired (exp <= now)".to_string());
+        return Err(JwtError::Expired);
     }
 
     let custom_issuer = custom_oidc_issuer();
@@ -226,14 +346,14 @@ fn validate_oidc_claims(payload_bytes: &[u8]) -> Result<OidcClaims, String> {
         .iter()
         .any(|&iss| !iss.is_empty() && iss == claims.iss)
     {
-        return Err(format!("Untrusted OIDC issuer: {}", claims.iss));
+        return Err(JwtError::UntrustedIssuer(claims.iss));
     }
 
     if claims.aud != DEFAULT_AUDIENCE {
-        return Err(format!(
-            "Invalid OIDC audience '{}'; expected '{}'",
-            claims.aud, DEFAULT_AUDIENCE
-        ));
+        return Err(JwtError::InvalidAudience {
+            found: claims.aud,
+            expected: DEFAULT_AUDIENCE,
+        });
     }
 
     Ok(claims)
@@ -242,36 +362,33 @@ fn validate_oidc_claims(payload_bytes: &[u8]) -> Result<OidcClaims, String> {
 fn validate_jwt_header_and_claims(
     header: &crate::keys::JwsHeader,
     payload_bytes: &[u8],
-) -> Result<OidcClaims, String> {
+) -> Result<OidcClaims, JwtError> {
     // Reject flip receipts or other non-access-token JWS payloads to prevent cross-context confusion.
     if let Some(typ) = header.typ.as_deref()
         && (typ.eq_ignore_ascii_case(JWT_TYP_FLIP_RECEIPT)
             || (!typ.eq_ignore_ascii_case(JWT_TYP_ACCESS_TOKEN)
                 && !typ.eq_ignore_ascii_case("at+jwt")))
     {
-        return Err(format!(
-            "Invalid JWT 'typ' header '{}'; expected 'JWT' or 'at+jwt'",
-            typ
-        ));
+        return Err(JwtError::InvalidTyp(typ.to_string()));
     }
 
     validate_oidc_claims(payload_bytes)
 }
 
-fn verify_jwt_with_jwks(token: &str, jwks: &JwkSet) -> Result<OidcClaims, String> {
+fn verify_jwt_with_jwks(token: &str, jwks: &JwkSet) -> Result<OidcClaims, JwtError> {
     let (header, payload_bytes) = verify_jws_with_jwks(token, jwks, None)?;
     validate_jwt_header_and_claims(&header, &payload_bytes)
 }
 
 /// Verifies an asymmetric (`EdDSA` or `RS256`) OIDC JWT against the local keyring.
 /// Symmetric `HS256` and `alg: "none"` tokens are strictly rejected.
-pub fn verify_jwt(token: &str) -> Result<OidcClaims, String> {
+pub fn verify_jwt(token: &str) -> Result<OidcClaims, JwtError> {
     let (header, payload_bytes) = KeyRing::global().verify_jws(token, None)?;
     validate_jwt_header_and_claims(&header, &payload_bytes)
 }
 
 /// Verifies an OIDC JWT against the local keyring first, falling back to `OIDC_JWKS_URI` if configured.
-pub async fn verify_jwt_async(token: &str) -> Result<OidcClaims, String> {
+pub async fn verify_jwt_async(token: &str) -> Result<OidcClaims, JwtError> {
     match verify_jwt(token) {
         Ok(claims) => Ok(claims),
         Err(local_err) => {
@@ -290,6 +407,48 @@ pub enum AuthError {
     MissingCredentials,
     InvalidCredentials(String),
     DeprovisionedAccount(String),
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCredentials => f.write_str("Missing Authorization header"),
+            Self::InvalidCredentials(msg) => f.write_str(msg),
+            Self::DeprovisionedAccount(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl Error for AuthError {}
+
+impl ResponseError for AuthError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            Self::MissingCredentials | Self::InvalidCredentials(_) => StatusCode::UNAUTHORIZED,
+            Self::DeprovisionedAccount(_) => StatusCode::FORBIDDEN,
+        }
+    }
+
+    fn error_response(&self) -> HttpResponse {
+        match self {
+            Self::MissingCredentials | Self::InvalidCredentials(_) => {
+                warn!("Unauthorized access attempt: {}", self);
+                HttpResponse::Unauthorized()
+                    .insert_header((
+                        header::WWW_AUTHENTICATE,
+                        "Bearer realm=\"okta-auth0\", Basic realm=\"enterprise-breakglass\"",
+                    ))
+                    .json(serde_json::json!({ "detail": "Incorrect enterprise credentials" }))
+            }
+            Self::DeprovisionedAccount(msg) => {
+                warn!("Revoked leaver access attempt: {}", msg);
+                HttpResponse::Forbidden().json(serde_json::json!({
+                    "detail": msg,
+                    "policy_layer": "scim_lifecycle_revocation"
+                }))
+            }
+        }
+    }
 }
 
 #[instrument(skip(req, pool))]
@@ -311,7 +470,7 @@ pub async fn resolve_principal(
                     .with_label_values(&["oidc_bearer", "unknown", "failure"])
                     .inc();
                 warn!("OIDC JWT verification failed: {}", e);
-                return Err(AuthError::InvalidCredentials(e));
+                return Err(AuthError::InvalidCredentials(e.to_string()));
             }
         };
 
@@ -476,7 +635,7 @@ pub async fn resolve_principal(
         })?;
 
         let password_hash: String = row.try_get("password_hash").unwrap_or_default();
-        if password_hash != calculate_sha257sum(password) {
+        if !sha257sum_digest(password).verify_hex(&password_hash) {
             IAM_AUTHN_TOTAL
                 .with_label_values(&["basic_breakglass", "local-breakglass", "failure"])
                 .inc();
@@ -647,13 +806,14 @@ pub fn evaluate_flip_policy(
     )
 }
 
-/// Evaluates Hybrid RBAC + ABAC + Change Advisory Board (CAB) Two-Person Integrity policy.
-pub fn evaluate_flip_policy_with_cab(
+/// Evaluates Hybrid RBAC + ABAC + Change Advisory Board (CAB) Two-Person Integrity policy,
+/// returning a strongly typed [`PolicyDecision`] sum type.
+pub fn decide_flip_policy(
     principal: &AuthenticatedPrincipal,
     requested_shots: usize,
     require_hardware_qpu: bool,
     cab: &CabContext,
-) -> PolicyEvaluation {
+) -> PolicyDecision {
     // 1. RBAC Role Check
     let has_exec_role = principal.has_role("Quantum-Executives");
     let has_analyst_role = principal.has_role("Quantum-Analysts");
@@ -663,11 +823,9 @@ pub fn evaluate_flip_policy_with_cab(
         IAM_AUTHZ_DECISIONS
             .with_label_values(&["rbac", "deny", "missing_flip_role"])
             .inc();
-        return PolicyEvaluation {
-            allowed: false,
-            allow_hardware_qpu: false,
-            policy_tier: "Denied (RBAC)".to_string(),
-            decision_reason: format!(
+        return PolicyDecision::Deny {
+            policy_tier: "Denied (RBAC)",
+            reason: format!(
                 "RBAC Policy Deny: Principal '{}' (roles={:?}) lacks an entitled operational role (Quantum-Executives, Quantum-Analysts, or CIAM-B2B-Partner)",
                 principal.username, principal.roles
             ),
@@ -698,15 +856,13 @@ pub fn evaluate_flip_policy_with_cab(
                     principal.username
                 )
             };
-            return PolicyEvaluation {
-                allowed: false,
-                allow_hardware_qpu: false,
+            return PolicyDecision::Deny {
                 policy_tier: if tail_risk_triggered {
-                    "Suspended (Unhedged Tail-Risk Freeze)".to_string()
+                    "Suspended (Unhedged Tail-Risk Freeze)"
                 } else {
-                    "Denied (CAB Change Freeze)".to_string()
+                    "Denied (CAB Change Freeze)"
                 },
-                decision_reason: detail,
+                reason: detail,
                 effective_max_batch: principal.max_batch_shots,
             };
         };
@@ -715,11 +871,9 @@ pub fn evaluate_flip_policy_with_cab(
             IAM_AUTHZ_DECISIONS
                 .with_label_values(&["cab", "deny", "missing_cab_countersigner"])
                 .inc();
-            return PolicyEvaluation {
-                allowed: false,
-                allow_hardware_qpu: false,
-                policy_tier: "Denied (CAB Two-Person Integrity)".to_string(),
-                decision_reason: format!(
+            return PolicyDecision::Deny {
+                policy_tier: "Denied (CAB Two-Person Integrity)",
+                reason: format!(
                     "CAB Policy Deny: Ticket '{}' presented by '{}' lacks a second-person countersignature header (X-CAB-Countersigner).",
                     ticket, principal.username
                 ),
@@ -733,11 +887,9 @@ pub fn evaluate_flip_policy_with_cab(
             IAM_AUTHZ_DECISIONS
                 .with_label_values(&["cab", "deny", "two_person_integrity_violation"])
                 .inc();
-            return PolicyEvaluation {
-                allowed: false,
-                allow_hardware_qpu: false,
-                policy_tier: "Denied (Two-Person Integrity Violation)".to_string(),
-                decision_reason: format!(
+            return PolicyDecision::Deny {
+                policy_tier: "Denied (Two-Person Integrity Violation)",
+                reason: format!(
                     "CAB Two-Person Integrity Violation: Principal '{}' attempted to countersign their own Change Advisory Board ticket '{}'. Self-certification of quantum coin flips is prohibited under SOX §404.",
                     principal.username, ticket
                 ),
@@ -751,11 +903,9 @@ pub fn evaluate_flip_policy_with_cab(
         IAM_AUTHZ_DECISIONS
             .with_label_values(&["abac", "deny", "batch_quota_exceeded"])
             .inc();
-        return PolicyEvaluation {
-            allowed: false,
-            allow_hardware_qpu: false,
-            policy_tier: "Denied (ABAC Quota)".to_string(),
-            decision_reason: format!(
+        return PolicyDecision::Deny {
+            policy_tier: "Denied (ABAC Quota)",
+            reason: format!(
                 "ABAC Policy Deny: Requested {} shots exceeds principal '{}' max_batch_shots entitlement ({})",
                 requested_shots, principal.username, principal.max_batch_shots
             ),
@@ -793,11 +943,9 @@ pub fn evaluate_flip_policy_with_cab(
             .with_label_values(&["abac", "deny", deny_reason])
             .inc();
 
-        return PolicyEvaluation {
-            allowed: false,
-            allow_hardware_qpu: false,
-            policy_tier: "Denied (ABAC Hardware QPU Gate)".to_string(),
-            decision_reason: format!(
+        return PolicyDecision::Deny {
+            policy_tier: "Denied (ABAC Hardware QPU Gate)",
+            reason: format!(
                 "ABAC Hardware QPU Gate Deny ({}): qpu_entitled={}, cost_center='{}', mfa_verified={}",
                 deny_reason,
                 principal.qpu_entitled,
@@ -808,28 +956,34 @@ pub fn evaluate_flip_policy_with_cab(
         };
     }
 
-    let policy_tier = if allow_hardware_qpu {
+    let tier = if allow_hardware_qpu {
         IAM_AUTHZ_DECISIONS
             .with_label_values(&["hybrid_rbac_abac", "allow", "hardware_qpu_authorized"])
             .inc();
-        format!(
-            "Hardware-QPU-Authorized (cost_center={})",
-            principal.cost_center
-        )
+        ExecutionTier::HardwareQpu {
+            cost_center: principal.cost_center.clone(),
+        }
     } else {
         IAM_AUTHZ_DECISIONS
             .with_label_values(&["hybrid_rbac_abac", "allow", "simulator_tier_only"])
             .inc();
-        "Simulator-Only (ABAC Cost-Control Tier)".to_string()
+        ExecutionTier::SimulatorOnly
     };
 
-    PolicyEvaluation {
-        allowed: true,
-        allow_hardware_qpu,
-        policy_tier,
-        decision_reason: "Authorized via Hybrid RBAC+ABAC policy engine".to_string(),
+    PolicyDecision::Allow {
+        tier,
         effective_max_batch: principal.max_batch_shots,
     }
+}
+
+/// Evaluates Hybrid RBAC + ABAC + Change Advisory Board (CAB) Two-Person Integrity policy.
+pub fn evaluate_flip_policy_with_cab(
+    principal: &AuthenticatedPrincipal,
+    requested_shots: usize,
+    require_hardware_qpu: bool,
+    cab: &CabContext,
+) -> PolicyEvaluation {
+    decide_flip_policy(principal, requested_shots, require_hardware_qpu, cab).into()
 }
 
 pub async fn record_iam_audit_event(
@@ -883,11 +1037,11 @@ pub struct TokenIssueRequest {
 #[instrument(skip(req))]
 pub async fn issue_demo_oidc_token(req: web::Json<TokenIssueRequest>) -> impl Responder {
     let alg = match req.alg.as_deref() {
-        Some(raw) => match SigningAlg::parse(raw) {
+        Some(raw) => match raw.parse::<SigningAlg>() {
             Ok(a) => a,
-            Err(msg) => {
+            Err(err) => {
                 return HttpResponse::BadRequest().json(serde_json::json!({
-                    "detail": msg
+                    "detail": err.to_string()
                 }));
             }
         },
@@ -986,7 +1140,7 @@ pub async fn issue_demo_oidc_token(req: web::Json<TokenIssueRequest>) -> impl Re
 
     let claims = OidcClaims {
         sub: sub.clone(),
-        iss: iss.clone(),
+        iss,
         aud: DEFAULT_AUDIENCE.to_string(),
         exp,
         iat: now,

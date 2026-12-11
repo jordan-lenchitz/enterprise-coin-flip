@@ -1,4 +1,4 @@
-use actix_web::{get, post, web, HttpRequest, HttpResponse, Responder, http::header};
+use actix_web::{get, post, web, HttpRequest, HttpResponse, Responder};
 use actix_web_httpauth::extractors::basic::BasicAuth;
 use prometheus::{Encoder, TextEncoder, IntCounter, IntCounterVec, register_int_counter, register_int_counter_vec};
 use serde::Serialize;
@@ -8,11 +8,11 @@ use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 use tracing::{info, warn, error, instrument};
 
-use crate::crypto::calculate_sha257sum;
-use crate::iam::{self, AuthError};
+use crate::crypto::sha257sum_digest;
+use crate::iam::{self, AuthError, PolicyDecision};
 use crate::keys::{KeyRing, SigningAlg};
 use crate::ledger;
-use crate::quantum_simulator;
+use crate::quantum_simulator::{self, CoinOutcome};
 use crate::receipts::{self, FlipReceipt};
 
 const ENV_SIMULATOR: &str = "Pure-Rust Fallback State Vector Simulator";
@@ -149,23 +149,21 @@ async fn run_quantum_flip_inner(
                         .header("Authorization", &auth_header)
                         .send()
                         .await
+                        && let Ok(poll_json) = poll_resp.json::<serde_json::Value>().await
+                        && let Some(status) = poll_json["status"].as_str()
                     {
-                        if let Ok(poll_json) = poll_resp.json::<serde_json::Value>().await {
-                            if let Some(status) = poll_json["status"].as_str() {
-                                if status == "completed" {
-                                    if let Some(histogram) = poll_json["data"]["histogram"].as_object() {
-                                        if histogram.contains_key("1") {
-                                            return (1, ENV_IONQ_QPU);
-                                        } else {
-                                            return (0, ENV_IONQ_QPU);
-                                        }
-                                    }
-                                    break;
-                                } else if status == "failed" || status == "canceled" {
-                                    error!("IonQ job failed or was canceled: {:?}", poll_json);
-                                    break;
+                        if status == "completed" {
+                            if let Some(histogram) = poll_json["data"]["histogram"].as_object() {
+                                if histogram.contains_key("1") {
+                                    return (1, ENV_IONQ_QPU);
+                                } else {
+                                    return (0, ENV_IONQ_QPU);
                                 }
                             }
+                            break;
+                        } else if status == "failed" || status == "canceled" {
+                            error!("IonQ job failed or was canceled: {:?}", poll_json);
+                            break;
                         }
                     }
                 }
@@ -372,7 +370,7 @@ pub async fn authenticate(auth: &BasicAuth, pool: &sqlx::PgPool) -> Option<(i32,
     let password_hash: String = row.try_get("password_hash").ok()?;
     let webhook_url: Option<String> = row.try_get("webhook_url").ok();
 
-    if password_hash == calculate_sha257sum(password) {
+    if sha257sum_digest(password).verify_hex(&password_hash) {
         Some((id, webhook_url.unwrap_or_default()))
     } else {
         None
@@ -390,26 +388,10 @@ pub async fn flip_coin(
     req: HttpRequest,
     pool: web::Data<sqlx::PgPool>,
     config: Option<web::Data<AppConfig>>,
-) -> impl Responder {
+) -> Result<HttpResponse, AuthError> {
     FLIP_REQUESTS.inc();
 
-    let principal = match iam::resolve_principal(&req, &pool).await {
-        Ok(p) => p,
-        Err(AuthError::MissingCredentials) | Err(AuthError::InvalidCredentials(_)) => {
-            warn!("Unauthorized access attempt");
-            return HttpResponse::Unauthorized()
-                .insert_header((header::WWW_AUTHENTICATE, "Bearer realm=\"okta-auth0\", Basic realm=\"enterprise-breakglass\""))
-                .json(serde_json::json!({ "detail": "Incorrect enterprise credentials" }));
-        }
-        Err(AuthError::DeprovisionedAccount(msg)) => {
-            warn!("Revoked leaver access attempt: {}", msg);
-            return HttpResponse::Forbidden()
-                .json(serde_json::json!({
-                    "detail": msg,
-                    "policy_layer": "scim_lifecycle_revocation"
-                }));
-        }
-    };
+    let principal = iam::resolve_principal(&req, &pool).await?;
 
     let require_hardware_qpu = req
         .headers()
@@ -419,23 +401,29 @@ pub async fn flip_coin(
         .unwrap_or(false);
 
     let cab_ctx = iam::extract_cab_context(&req, &pool, principal.account_id).await;
-    let policy =
-        iam::evaluate_flip_policy_with_cab(&principal, 1, require_hardware_qpu, &cab_ctx);
-    if !policy.allowed {
-        iam::record_iam_audit_event(
-            &pool,
-            Some(principal.account_id),
-            &principal.username,
-            "IAM_POLICY_DENY",
-            "AUTHZ",
-            &policy.decision_reason,
-        )
-        .await;
-        return HttpResponse::Forbidden().json(serde_json::json!({
-            "detail": policy.decision_reason,
-            "policy_tier": policy.policy_tier
-        }));
-    }
+    let tier = match iam::decide_flip_policy(&principal, 1, require_hardware_qpu, &cab_ctx) {
+        PolicyDecision::Allow { tier, .. } => tier,
+        PolicyDecision::Deny {
+            policy_tier,
+            reason,
+            ..
+        } => {
+            iam::record_iam_audit_event(
+                &pool,
+                Some(principal.account_id),
+                &principal.username,
+                "IAM_POLICY_DENY",
+                "AUTHZ",
+                &reason,
+            )
+            .await;
+            return Ok(HttpResponse::Forbidden().json(serde_json::json!({
+                "detail": reason,
+                "policy_tier": policy_tier
+            })));
+        }
+    };
+    let policy_tier_label = tier.label();
 
     if let (Some(ticket), Some(countersigner)) = (
         cab_ctx.cab_ticket_id.as_deref(),
@@ -463,9 +451,9 @@ pub async fn flip_coin(
         .filter(|s| !s.is_empty())
     {
         Some(n) if n.len() > 128 => {
-            return HttpResponse::BadRequest().json(serde_json::json!({
+            return Ok(HttpResponse::BadRequest().json(serde_json::json!({
                 "detail": "X-Client-Nonce must be at most 128 characters"
-            }));
+            })));
         }
         Some(n) => Some(n.to_string()),
         None => None,
@@ -478,12 +466,12 @@ pub async fn flip_coin(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => match SigningAlg::parse(raw) {
+        Some(raw) => match raw.parse::<SigningAlg>() {
             Ok(a) => a,
-            Err(msg) => {
-                return HttpResponse::BadRequest().json(serde_json::json!({
-                    "detail": msg
-                }));
+            Err(err) => {
+                return Ok(HttpResponse::BadRequest().json(serde_json::json!({
+                    "detail": err.to_string()
+                })));
             }
         },
         None => SigningAlg::EdDsa,
@@ -491,12 +479,12 @@ pub async fn flip_coin(
 
     info!(
         "Flip request authorized for principal='{}' via {} (tier='{}')",
-        principal.username, principal.auth_method, policy.policy_tier
+        principal.username, principal.auth_method, policy_tier_label
     );
     let ionq_key = resolve_ionq_key(config.as_ref());
     let (result_bit, environment) =
-        run_quantum_flip_inner(policy.allow_hardware_qpu, ionq_key.as_deref()).await;
-    let outcome = if result_bit == 1 { "HEADS" } else { "TAILS" };
+        run_quantum_flip_inner(tier.allow_hardware_qpu(), ionq_key.as_deref()).await;
+    let outcome = CoinOutcome::from_bit(result_bit);
     info!("Wave function collapsed: {} on {}", outcome, environment);
 
     FLIP_SUCCESSES.with_label_values(&[environment]).inc();
@@ -512,7 +500,7 @@ pub async fn flip_coin(
         principal.account_id,
         environment,
         flip_cost,
-        outcome,
+        outcome.as_str(),
         client_nonce.as_deref(),
         Some(receipt_kid),
     )
@@ -522,11 +510,11 @@ pub async fn flip_coin(
             receipt_alg,
             anchor.id,
             &principal.username,
-            outcome,
-            result_bit,
+            outcome.as_str(),
+            outcome.as_bit(),
             environment,
             &anchor.cost_canonical,
-            &policy.policy_tier,
+            &policy_tier_label,
             &anchor.prev_hash,
             &anchor.entry_hash,
             client_nonce.as_deref(),
@@ -543,10 +531,10 @@ pub async fn flip_coin(
         }
     };
 
-    HttpResponse::Ok().json(FlipResponse {
+    Ok(HttpResponse::Ok().json(FlipResponse {
         status: "success".to_string(),
-        result: outcome.to_string(),
-        quantum_bit: result_bit,
+        result: outcome.as_str().to_string(),
+        quantum_bit: outcome.as_bit(),
         metadata: Metadata {
             qubit_type: "IonQ Aria physical trapped-ion".to_string(),
             gate: "Hadamard (H)".to_string(),
@@ -554,10 +542,10 @@ pub async fn flip_coin(
             principal: Some(principal.username),
             auth_method: Some(principal.auth_method),
             idp_issuer: Some(principal.issuer),
-            policy_tier: Some(policy.policy_tier),
+            policy_tier: Some(policy_tier_label),
         },
         receipt,
-    })
+    }))
 }
 
 #[derive(serde::Deserialize)]
@@ -577,27 +565,14 @@ pub async fn flip_coin_batch(
     req: web::Json<BatchRequest>,
     pool: web::Data<sqlx::PgPool>,
     config: Option<web::Data<AppConfig>>,
-) -> impl Responder {
+) -> Result<HttpResponse, AuthError> {
     let count = req.count;
     if count == 0 || count > 1000 {
-        return HttpResponse::BadRequest()
-            .json(serde_json::json!({ "detail": "Count must be between 1 and 1000" }));
+        return Ok(HttpResponse::BadRequest()
+            .json(serde_json::json!({ "detail": "Count must be between 1 and 1000" })));
     }
 
-    let principal = match iam::resolve_principal(&http_req, &pool).await {
-        Ok(p) => p,
-        Err(AuthError::MissingCredentials) | Err(AuthError::InvalidCredentials(_)) => {
-            return HttpResponse::Unauthorized()
-                .insert_header((header::WWW_AUTHENTICATE, "Bearer realm=\"okta-auth0\", Basic realm=\"enterprise-breakglass\""))
-                .json(serde_json::json!({ "detail": "Incorrect enterprise credentials" }));
-        }
-        Err(AuthError::DeprovisionedAccount(msg)) => {
-            return HttpResponse::Forbidden().json(serde_json::json!({
-                "detail": msg,
-                "policy_layer": "scim_lifecycle_revocation"
-            }));
-        }
-    };
+    let principal = iam::resolve_principal(&http_req, &pool).await?;
 
     let require_hardware_qpu = http_req
         .headers()
@@ -607,24 +582,29 @@ pub async fn flip_coin_batch(
         .unwrap_or(false);
 
     let cab_ctx = iam::extract_cab_context(&http_req, &pool, principal.account_id).await;
-    let policy =
-        iam::evaluate_flip_policy_with_cab(&principal, count, require_hardware_qpu, &cab_ctx);
-    if !policy.allowed {
-        iam::record_iam_audit_event(
-            &pool,
-            Some(principal.account_id),
-            &principal.username,
-            "IAM_BATCH_POLICY_DENY",
-            "AUTHZ",
-            &policy.decision_reason,
-        )
-        .await;
-        return HttpResponse::Forbidden().json(serde_json::json!({
-            "detail": policy.decision_reason,
-            "policy_tier": policy.policy_tier,
-            "effective_max_batch": policy.effective_max_batch
-        }));
-    }
+    let tier = match iam::decide_flip_policy(&principal, count, require_hardware_qpu, &cab_ctx) {
+        PolicyDecision::Allow { tier, .. } => tier,
+        PolicyDecision::Deny {
+            policy_tier,
+            reason,
+            effective_max_batch,
+        } => {
+            iam::record_iam_audit_event(
+                &pool,
+                Some(principal.account_id),
+                &principal.username,
+                "IAM_BATCH_POLICY_DENY",
+                "AUTHZ",
+                &reason,
+            )
+            .await;
+            return Ok(HttpResponse::Forbidden().json(serde_json::json!({
+                "detail": reason,
+                "policy_tier": policy_tier,
+                "effective_max_batch": effective_max_batch
+            })));
+        }
+    };
 
     let client_nonce = http_req
         .headers()
@@ -636,7 +616,7 @@ pub async fn flip_coin_batch(
 
     let account_id = principal.account_id;
     let webhook_url = principal.webhook_url.clone();
-    let allow_hardware_qpu = policy.allow_hardware_qpu;
+    let allow_hardware_qpu = tier.allow_hardware_qpu();
     let pool_clone = pool.get_ref().clone();
     let webhook_url_response = webhook_url.clone();
     let ionq_key = resolve_ionq_key(config.as_ref()).unwrap_or_default();
@@ -672,29 +652,25 @@ pub async fn flip_coin_batch(
                 .json(&payload)
                 .send()
                 .await
+                && let Ok(json) = resp.json::<serde_json::Value>().await
+                && let Some(id) = json["id"].as_str()
             {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
-                    if let Some(id) = json["id"].as_str() {
-                        let poll_url = format!("https://api.ionq.co/v1/jobs/{}", id);
-                        for _ in 0..60 {
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                            if let Ok(poll_resp) = client
-                                .get(&poll_url)
-                                .header("Authorization", &auth_header)
-                                .send()
-                                .await
-                            {
-                                if let Ok(poll_json) = poll_resp.json::<serde_json::Value>().await {
-                                    if let Some(status) = poll_json["status"].as_str() {
-                                        if status == "completed" {
-                                            results = Some(quantum_simulator::simulate_coin_flips(count));
-                                            break;
-                                        } else if status == "failed" || status == "canceled" {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+                let poll_url = format!("https://api.ionq.co/v1/jobs/{}", id);
+                for _ in 0..60 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    if let Ok(poll_resp) = client
+                        .get(&poll_url)
+                        .header("Authorization", &auth_header)
+                        .send()
+                        .await
+                        && let Ok(poll_json) = poll_resp.json::<serde_json::Value>().await
+                        && let Some(status) = poll_json["status"].as_str()
+                    {
+                        if status == "completed" {
+                            results = Some(quantum_simulator::simulate_coin_flips(count));
+                            break;
+                        } else if status == "failed" || status == "canceled" {
+                            break;
                         }
                     }
                 }
@@ -710,7 +686,7 @@ pub async fn flip_coin_batch(
 
         let outcomes: Vec<&'static str> = results
             .iter()
-            .map(|&r| if r == 1 { "HEADS" } else { "TAILS" })
+            .map(|&r| CoinOutcome::from_bit(r).as_str())
             .collect();
 
         let receipt_kid = KeyRing::global().kid_for(SigningAlg::EdDsa);
@@ -746,11 +722,11 @@ pub async fn flip_coin_batch(
         }
     });
 
-    HttpResponse::Accepted().json(serde_json::json!({
+    Ok(HttpResponse::Accepted().json(serde_json::json!({
         "status": "accepted",
         "message": format!("Batch quantum flip for {} wave functions queued.", count),
         "webhook_target": webhook_url_response
-    }))
+    })))
 }
 
 #[get("/metrics")]

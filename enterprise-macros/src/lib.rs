@@ -6,6 +6,30 @@ use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{Attribute, ItemFn, LitStr, MetaNameValue, Token, parse_macro_input};
 
+fn is_valid_soc2_control(code: &str) -> bool {
+    let rest = if let Some(r) = code.strip_prefix("CC") {
+        r
+    } else if let Some(r) = code.strip_prefix("PI") {
+        r
+    } else if let Some(r) = code
+        .strip_prefix('A')
+        .or_else(|| code.strip_prefix('C'))
+        .or_else(|| code.strip_prefix('P'))
+    {
+        r
+    } else {
+        return false;
+    };
+
+    let Some((major, minor)) = rest.split_once('.') else {
+        return false;
+    };
+    !major.is_empty()
+        && !minor.is_empty()
+        && major.bytes().all(|b| b.is_ascii_digit())
+        && minor.bytes().all(|b| b.is_ascii_digit())
+}
+
 struct AuditArgs {
     soc2: String,
     tier: String,
@@ -38,9 +62,49 @@ impl Parse for AuditArgs {
             };
 
             match key.as_str() {
-                "soc2" => soc2 = Some(lit_str.value()),
-                "tier" => tier = Some(lit_str.value()),
-                "description" => description = Some(lit_str.value()),
+                "soc2" => {
+                    if soc2.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            &pair.path,
+                            "duplicate `soc2` attribute on #[enterprise_audited]",
+                        ));
+                    }
+                    let val = lit_str.value();
+                    if !is_valid_soc2_control(&val) {
+                        return Err(syn::Error::new_spanned(
+                            lit_str,
+                            format!(
+                                "invalid SOC 2 Trust Services Criteria code `{val}`; expected e.g. `CC6.1`, `CC7.2`, `A1.2`, `PI1.4`, `C1.1`, or `P1.1`"
+                            ),
+                        ));
+                    }
+                    soc2 = Some(val);
+                }
+                "tier" => {
+                    if tier.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            &pair.path,
+                            "duplicate `tier` attribute on #[enterprise_audited]",
+                        ));
+                    }
+                    let val = lit_str.value();
+                    if val.trim().is_empty() {
+                        return Err(syn::Error::new_spanned(
+                            lit_str,
+                            "`tier` on #[enterprise_audited] must not be empty",
+                        ));
+                    }
+                    tier = Some(val);
+                }
+                "description" => {
+                    if description.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            &pair.path,
+                            "duplicate `description` attribute on #[enterprise_audited]",
+                        ));
+                    }
+                    description = Some(lit_str.value());
+                }
                 other => {
                     return Err(syn::Error::new_spanned(
                         &pair.path,
@@ -194,6 +258,24 @@ fn extract_route_info(attrs: &[Attribute]) -> (String, String) {
 /// #[enterprise_audited(soc2 = 601, tier = "qpu")]
 /// fn non_string_value() {}
 /// ```
+///
+/// Invalid SOC 2 Trust Services Criteria codes are rejected at compile time:
+///
+/// ```compile_fail
+/// use enterprise_macros::enterprise_audited;
+///
+/// #[enterprise_audited(soc2 = "YOLO", tier = "qpu")]
+/// fn invalid_soc2_code() {}
+/// ```
+///
+/// Duplicate attribute keys are rejected at compile time:
+///
+/// ```compile_fail
+/// use enterprise_macros::enterprise_audited;
+///
+/// #[enterprise_audited(soc2 = "CC6.1", soc2 = "CC7.2", tier = "qpu")]
+/// fn duplicate_soc2_key() {}
+/// ```
 #[proc_macro_attribute]
 pub fn enterprise_audited(args: TokenStream, input: TokenStream) -> TokenStream {
     let audit_args = parse_macro_input!(args as AuditArgs);
@@ -252,6 +334,25 @@ mod tests {
             .err()
             .expect("unknown key should fail");
         assert!(err.to_string().contains("unknown enterprise_audited attribute `bogus`"));
+    }
+
+    #[test]
+    fn rejects_invalid_soc2_codes_and_duplicates() {
+        let err = syn::parse_str::<AuditArgs>(r#"soc2 = "NOT_A_CONTROL", tier = "qpu""#)
+            .err()
+            .expect("invalid SOC 2 code should fail");
+        assert!(err.to_string().contains("invalid SOC 2 Trust Services Criteria code"));
+
+        let dup_err =
+            syn::parse_str::<AuditArgs>(r#"soc2 = "CC6.1", soc2 = "CC7.2", tier = "qpu""#)
+                .err()
+                .expect("duplicate soc2 should fail");
+        assert!(dup_err.to_string().contains("duplicate `soc2` attribute"));
+
+        let empty_tier = syn::parse_str::<AuditArgs>(r#"soc2 = "A1.2", tier = "   ""#)
+            .err()
+            .expect("empty tier should fail");
+        assert!(empty_tier.to_string().contains("must not be empty"));
     }
 
     #[test]

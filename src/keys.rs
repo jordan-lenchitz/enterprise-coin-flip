@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use signature::{SignatureEncoding as _, Signer as _, Verifier as _};
 use std::env;
+use std::error::Error;
+use std::fmt;
+use std::str::FromStr;
 use std::sync::OnceLock;
 use tracing::{info, warn};
 
@@ -24,6 +27,65 @@ pub const DEFAULT_RSA_KID: &str = "jordanlenchitz-rsa-2026-01";
 
 pub const JWT_TYP_ACCESS_TOKEN: &str = "JWT";
 pub const JWT_TYP_FLIP_RECEIPT: &str = "quantum-flip-receipt+jwt";
+
+/// Structured cryptographic and JWS/JWKS verification errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyError {
+    UnsupportedAlgorithm(String),
+    MalformedJws(&'static str),
+    UnexpectedTyp {
+        found: Option<String>,
+        expected: String,
+    },
+    UnknownKeyId(String),
+    AlgorithmConfusion {
+        header_alg: SigningAlg,
+        kid: String,
+        key_alg: String,
+    },
+    NoMatchingJwk(SigningAlg),
+    KeyTypeMismatch,
+    InvalidJwk(String),
+    InvalidSignature(SigningAlg),
+    Serialization(String),
+}
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedAlgorithm(alg) => write!(
+                f,
+                "Unsupported signing algorithm '{alg}'; expected 'EdDSA' or 'RS256'"
+            ),
+            Self::MalformedJws(msg) => f.write_str(msg),
+            Self::UnexpectedTyp { found, expected } => {
+                write!(f, "Unexpected JWS 'typ' header {found:?}; expected '{expected}'")
+            }
+            Self::UnknownKeyId(kid) => write!(f, "Unknown JWS key ID (kid): '{kid}'"),
+            Self::AlgorithmConfusion {
+                header_alg,
+                kid,
+                key_alg,
+            } => write!(
+                f,
+                "JWS algorithm confusion rejected: header alg '{header_alg}' does not match JWK '{kid}' alg '{key_alg}'"
+            ),
+            Self::NoMatchingJwk(alg) => {
+                write!(f, "No matching public JWK found for alg '{alg}'")
+            }
+            Self::KeyTypeMismatch => {
+                f.write_str("JWK key type does not match JWS header algorithm")
+            }
+            Self::InvalidJwk(msg) => f.write_str(msg),
+            Self::InvalidSignature(alg) => {
+                write!(f, "Invalid {alg} cryptographic signature")
+            }
+            Self::Serialization(msg) => write!(f, "Failed to serialize JWS header: {msg}"),
+        }
+    }
+}
+
+impl Error for KeyError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SigningAlg {
@@ -34,7 +96,9 @@ pub enum SigningAlg {
 }
 
 impl SigningAlg {
-    pub fn as_str(self) -> &'static str {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             SigningAlg::EdDsa => "EdDSA",
             SigningAlg::Rs256 => "RS256",
@@ -48,18 +112,29 @@ impl SigningAlg {
     /// use enterprise_coin_flip::keys::SigningAlg;
     ///
     /// assert_eq!(SigningAlg::parse("EdDSA").unwrap(), SigningAlg::EdDsa);
-    /// assert_eq!(SigningAlg::parse("rs256").unwrap(), SigningAlg::Rs256);
+    /// assert_eq!("rs256".parse::<SigningAlg>().unwrap(), SigningAlg::Rs256);
     /// assert!(SigningAlg::parse("HS256").is_err());
     /// assert!(SigningAlg::parse("none").is_err());
     /// ```
-    pub fn parse(s: &str) -> Result<Self, String> {
+    pub fn parse(s: &str) -> Result<Self, KeyError> {
+        s.parse()
+    }
+}
+
+impl fmt::Display for SigningAlg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SigningAlg {
+    type Err = KeyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim() {
             "EdDSA" | "eddsa" | "EDDSA" | "Ed25519" | "ed25519" => Ok(SigningAlg::EdDsa),
             "RS256" | "rs256" => Ok(SigningAlg::Rs256),
-            other => Err(format!(
-                "Unsupported signing algorithm '{}'; expected 'EdDSA' or 'RS256'",
-                other
-            )),
+            other => Err(KeyError::UnsupportedAlgorithm(other.to_string())),
         }
     }
 }
@@ -296,7 +371,7 @@ impl KeyRing {
         alg: SigningAlg,
         typ: &str,
         payload_bytes: &[u8],
-    ) -> Result<String, String> {
+    ) -> Result<String, KeyError> {
         let cached_header = match (alg, typ) {
             (SigningAlg::EdDsa, JWT_TYP_ACCESS_TOKEN) => Some(self.ed25519_jwt_header_b64.as_str()),
             (SigningAlg::EdDsa, JWT_TYP_FLIP_RECEIPT) => {
@@ -317,7 +392,7 @@ impl KeyRing {
                 kid: Some(self.kid_for(alg).to_string()),
             };
             let header_json = serde_json::to_vec(&header)
-                .map_err(|e| format!("Failed to serialize JWS header: {}", e))?;
+                .map_err(|e| KeyError::Serialization(e.to_string()))?;
             dynamic_header = URL_SAFE_NO_PAD.encode(&header_json);
             dynamic_header.as_str()
         };
@@ -355,7 +430,7 @@ impl KeyRing {
         &self,
         token: &str,
         expected_typ: Option<&str>,
-    ) -> Result<(JwsHeader, Vec<u8>), String> {
+    ) -> Result<(JwsHeader, Vec<u8>), KeyError> {
         let (header_b64, payload_b64, sig_b64, header, header_alg) =
             parse_and_validate_jws(token, expected_typ)?;
 
@@ -365,16 +440,15 @@ impl KeyRing {
             } else if kid == self.rsa_kid {
                 SigningAlg::Rs256
             } else {
-                return Err(format!("Unknown JWS key ID (kid): '{}'", kid));
+                return Err(KeyError::UnknownKeyId(kid.to_string()));
             };
 
             if expected_kid_alg != header_alg {
-                return Err(format!(
-                    "JWS algorithm confusion rejected: header alg '{}' does not match JWK '{}' alg '{}'",
-                    header_alg.as_str(),
-                    kid,
-                    expected_kid_alg.as_str()
-                ));
+                return Err(KeyError::AlgorithmConfusion {
+                    header_alg,
+                    kid: kid.to_string(),
+                    key_alg: expected_kid_alg.as_str().to_string(),
+                });
             }
         }
 
@@ -390,68 +464,69 @@ impl KeyRing {
 
         let payload_bytes = URL_SAFE_NO_PAD
             .decode(payload_b64)
-            .map_err(|_| "Malformed JWS payload base64url".to_string())?;
+            .map_err(|_| KeyError::MalformedJws("Malformed JWS payload base64url"))?;
 
         Ok((header, payload_bytes))
     }
 }
 
 /// Reconstructs a pure-Rust public verifying key directly from an RFC 7517 / RFC 8037 JWK.
-pub fn public_key_from_jwk(jwk: &Jwk) -> Result<(SigningAlg, PublicVerifyKey), String> {
+pub fn public_key_from_jwk(jwk: &Jwk) -> Result<(SigningAlg, PublicVerifyKey), KeyError> {
     match jwk.kty.as_str() {
         "OKP" => {
             if jwk.crv.as_deref() != Some("Ed25519") {
-                return Err(format!("Unsupported OKP curve: {:?}", jwk.crv));
+                return Err(KeyError::InvalidJwk(format!(
+                    "Unsupported OKP curve: {:?}",
+                    jwk.crv
+                )));
             }
-            let x_b64 = jwk
-                .x
-                .as_deref()
-                .ok_or_else(|| "Ed25519 JWK missing 'x' public coordinate".to_string())?;
-            let x_bytes = URL_SAFE_NO_PAD
-                .decode(x_b64)
-                .map_err(|_| "Malformed base64url in Ed25519 JWK 'x'".to_string())?;
-            let key_bytes: [u8; 32] = x_bytes
-                .try_into()
-                .map_err(|_| "Invalid Ed25519 public key length; expected 32 bytes".to_string())?;
+            let x_b64 = jwk.x.as_deref().ok_or_else(|| {
+                KeyError::InvalidJwk("Ed25519 JWK missing 'x' public coordinate".to_string())
+            })?;
+            let x_bytes = URL_SAFE_NO_PAD.decode(x_b64).map_err(|_| {
+                KeyError::InvalidJwk("Malformed base64url in Ed25519 JWK 'x'".to_string())
+            })?;
+            let key_bytes: [u8; 32] = x_bytes.try_into().map_err(|_| {
+                KeyError::InvalidJwk(
+                    "Invalid Ed25519 public key length; expected 32 bytes".to_string(),
+                )
+            })?;
             let vk = Ed25519VerifyingKey::from_bytes(&key_bytes)
-                .map_err(|e| format!("Invalid Ed25519 public key bytes: {}", e))?;
+                .map_err(|e| KeyError::InvalidJwk(format!("Invalid Ed25519 public key bytes: {e}")))?;
             Ok((SigningAlg::EdDsa, PublicVerifyKey::Ed25519(vk)))
         }
         "RSA" => {
-            let n_b64 = jwk
-                .n
-                .as_deref()
-                .ok_or_else(|| "RSA JWK missing 'n' modulus".to_string())?;
-            let e_b64 = jwk
-                .e
-                .as_deref()
-                .ok_or_else(|| "RSA JWK missing 'e' exponent".to_string())?;
-            let n_bytes = URL_SAFE_NO_PAD
-                .decode(n_b64)
-                .map_err(|_| "Malformed base64url in RSA JWK 'n'".to_string())?;
-            let e_bytes = URL_SAFE_NO_PAD
-                .decode(e_b64)
-                .map_err(|_| "Malformed base64url in RSA JWK 'e'".to_string())?;
+            let n_b64 = jwk.n.as_deref().ok_or_else(|| {
+                KeyError::InvalidJwk("RSA JWK missing 'n' modulus".to_string())
+            })?;
+            let e_b64 = jwk.e.as_deref().ok_or_else(|| {
+                KeyError::InvalidJwk("RSA JWK missing 'e' exponent".to_string())
+            })?;
+            let n_bytes = URL_SAFE_NO_PAD.decode(n_b64).map_err(|_| {
+                KeyError::InvalidJwk("Malformed base64url in RSA JWK 'n'".to_string())
+            })?;
+            let e_bytes = URL_SAFE_NO_PAD.decode(e_b64).map_err(|_| {
+                KeyError::InvalidJwk("Malformed base64url in RSA JWK 'e'".to_string())
+            })?;
             let n = BigUint::from_bytes_be(&n_bytes);
             let e = BigUint::from_bytes_be(&e_bytes);
             let pub_key = RsaPublicKey::new(n, e)
-                .map_err(|e| format!("Invalid RSA public components: {}", e))?;
+                .map_err(|e| KeyError::InvalidJwk(format!("Invalid RSA public components: {e}")))?;
             Ok((
                 SigningAlg::Rs256,
                 PublicVerifyKey::Rsa(RsaVerifyingKey::<Sha256>::new(pub_key)),
             ))
         }
-        other => Err(format!(
-            "Unsupported JWK key type '{}'; only asymmetric OKP (Ed25519) and RSA are permitted",
-            other
-        )),
+        other => Err(KeyError::InvalidJwk(format!(
+            "Unsupported JWK key type '{other}'; only asymmetric OKP (Ed25519) and RSA are permitted"
+        ))),
     }
 }
 
 fn parse_and_validate_jws<'a>(
     token: &'a str,
     expected_typ: Option<&str>,
-) -> Result<(&'a str, &'a str, &'a str, JwsHeader, SigningAlg), String> {
+) -> Result<(&'a str, &'a str, &'a str, JwsHeader, SigningAlg), KeyError> {
     let (header_b64, payload_b64, sig_b64) = {
         let mut parts = token.split('.');
         match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -461,38 +536,33 @@ fn parse_and_validate_jws<'a>(
                 (h, p, s)
             }
             _ => {
-                return Err(
-                    "Malformed JWS: expected 3 non-empty dot-separated segments".to_string()
-                );
+                return Err(KeyError::MalformedJws(
+                    "Malformed JWS: expected 3 non-empty dot-separated segments",
+                ));
             }
         }
     };
 
     let header_bytes = URL_SAFE_NO_PAD
         .decode(header_b64)
-        .map_err(|_| "Malformed JWS header base64url".to_string())?;
+        .map_err(|_| KeyError::MalformedJws("Malformed JWS header base64url"))?;
     let header: JwsHeader = serde_json::from_slice(&header_bytes)
-        .map_err(|_| "Malformed JWS header JSON".to_string())?;
+        .map_err(|_| KeyError::MalformedJws("Malformed JWS header JSON"))?;
 
     // Strict asymmetric algorithm pinning: reject 'none', 'HS256', or unknown algorithms.
     let header_alg = match header.alg.as_str() {
         "EdDSA" => SigningAlg::EdDsa,
         "RS256" => SigningAlg::Rs256,
-        other => {
-            return Err(format!(
-                "Unsupported JWT/JWS signing algorithm '{}'; only asymmetric EdDSA and RS256 are accepted",
-                other
-            ));
-        }
+        other => return Err(KeyError::UnsupportedAlgorithm(other.to_string())),
     };
 
     if let Some(required_typ) = expected_typ
         && header.typ.as_deref() != Some(required_typ)
     {
-        return Err(format!(
-            "Unexpected JWS 'typ' header {:?}; expected '{}'",
-            header.typ, required_typ
-        ));
+        return Err(KeyError::UnexpectedTyp {
+            found: header.typ,
+            expected: required_typ.to_string(),
+        });
     }
 
     Ok((header_b64, payload_b64, sig_b64, header, header_alg))
@@ -502,30 +572,30 @@ fn verify_ed25519_signature(
     verifying_key: &Ed25519VerifyingKey,
     signing_input: &[u8],
     sig_b64: &str,
-) -> Result<(), String> {
+) -> Result<(), KeyError> {
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64)
-        .map_err(|_| "Malformed JWS signature base64url".to_string())?;
+        .map_err(|_| KeyError::MalformedJws("Malformed JWS signature base64url"))?;
     let sig = Ed25519Signature::from_slice(&sig_bytes)
-        .map_err(|_| "Invalid EdDSA cryptographic signature".to_string())?;
+        .map_err(|_| KeyError::InvalidSignature(SigningAlg::EdDsa))?;
     verifying_key
         .verify_strict(signing_input, &sig)
-        .map_err(|_| "Invalid EdDSA cryptographic signature".to_string())
+        .map_err(|_| KeyError::InvalidSignature(SigningAlg::EdDsa))
 }
 
 fn verify_rsa_signature(
     verifying_key: &RsaVerifyingKey<Sha256>,
     signing_input: &[u8],
     sig_b64: &str,
-) -> Result<(), String> {
+) -> Result<(), KeyError> {
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64)
-        .map_err(|_| "Malformed JWS signature base64url".to_string())?;
+        .map_err(|_| KeyError::MalformedJws("Malformed JWS signature base64url"))?;
     let sig = RsaSignature::try_from(sig_bytes.as_slice())
-        .map_err(|_| "Invalid RS256 cryptographic signature".to_string())?;
+        .map_err(|_| KeyError::InvalidSignature(SigningAlg::Rs256))?;
     verifying_key
         .verify(signing_input, &sig)
-        .map_err(|_| "Invalid RS256 cryptographic signature".to_string())
+        .map_err(|_| KeyError::InvalidSignature(SigningAlg::Rs256))
 }
 
 /// Verifies a compact JWS strictly against a public `JwkSet` (used both locally and for offline/external JWKS).
@@ -533,7 +603,7 @@ pub fn verify_jws_with_jwks(
     token: &str,
     jwks: &JwkSet,
     expected_typ: Option<&str>,
-) -> Result<(JwsHeader, Vec<u8>), String> {
+) -> Result<(JwsHeader, Vec<u8>), KeyError> {
     let (header_b64, payload_b64, sig_b64, header, header_alg) =
         parse_and_validate_jws(token, expected_typ)?;
 
@@ -541,31 +611,25 @@ pub fn verify_jws_with_jwks(
         jwks.keys
             .iter()
             .find(|k| k.kid == kid)
-            .ok_or_else(|| format!("Unknown JWS key ID (kid): '{}'", kid))?
+            .ok_or_else(|| KeyError::UnknownKeyId(kid.to_string()))?
     } else {
         jwks.keys
             .iter()
             .find(|k| k.alg == header_alg.as_str())
-            .ok_or_else(|| {
-                format!(
-                    "No matching public JWK found for alg '{}'",
-                    header_alg.as_str()
-                )
-            })?
+            .ok_or(KeyError::NoMatchingJwk(header_alg))?
     };
 
     if jwk.alg != header_alg.as_str() {
-        return Err(format!(
-            "JWS algorithm confusion rejected: header alg '{}' does not match JWK '{}' alg '{}'",
-            header_alg.as_str(),
-            jwk.kid,
-            jwk.alg
-        ));
+        return Err(KeyError::AlgorithmConfusion {
+            header_alg,
+            kid: jwk.kid.clone(),
+            key_alg: jwk.alg.clone(),
+        });
     }
 
     let (key_alg, pub_key) = public_key_from_jwk(jwk)?;
     if key_alg != header_alg {
-        return Err("JWK key type does not match JWS header algorithm".to_string());
+        return Err(KeyError::KeyTypeMismatch);
     }
 
     let signing_input = &token.as_bytes()[..header_b64.len() + 1 + payload_b64.len()];
@@ -576,7 +640,7 @@ pub fn verify_jws_with_jwks(
 
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(payload_b64)
-        .map_err(|_| "Malformed JWS payload base64url".to_string())?;
+        .map_err(|_| KeyError::MalformedJws("Malformed JWS payload base64url"))?;
 
     Ok((header, payload_bytes))
 }
