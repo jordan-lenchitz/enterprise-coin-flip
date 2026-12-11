@@ -63,6 +63,8 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Run Tests
         run: |
@@ -70,7 +72,7 @@ jobs:
 
       - name: Smoke-Test Benchmarks
         run: |
-          cargo bench --bench perf -- --test
+          cargo test --bench perf -- --test
 
   validate-infra:
     name: Validate OpenTofu / Terraform
