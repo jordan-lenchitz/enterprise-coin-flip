@@ -41,6 +41,11 @@ resource "google_sql_database_instance" "postgres" {
 
   settings {
     tier = var.db_tier
+
+    ip_configuration {
+      ipv4_enabled = false
+      ssl_mode     = "ENCRYPTED_ONLY"
+    }
   }
 
   depends_on = [google_project_service.apis]

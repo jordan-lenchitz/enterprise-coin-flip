@@ -1,6 +1,7 @@
 IAAC ?= $(shell command -v tofu 2>/dev/null || echo terraform)
+TRIVY_IMAGE := ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
 
-.PHONY: run test bench db-up db-down db-migrate infra-init infra-fmt infra-validate infra-plan infra-apply infra-destroy
+.PHONY: run test bench security-scan db-up db-down db-migrate infra-init infra-fmt infra-validate infra-plan infra-apply infra-destroy
 
 db-up:
 	docker compose up -d postgres
@@ -19,6 +20,14 @@ test:
 
 bench:
 	cargo bench --bench perf
+
+security-scan:
+	docker run --rm -v "$(CURDIR):/repo:ro" $(TRIVY_IMAGE) fs \
+		--scanners vuln,misconfig,secret \
+		--severity HIGH,CRITICAL \
+		--skip-dirs target \
+		--exit-code 1 \
+		/repo
 
 infra-init:
 	$(IAAC) -chdir=infra init
