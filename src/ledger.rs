@@ -57,26 +57,71 @@ pub fn format_cost_canonical(cost: f64) -> String {
     format!("{:.4}", cost)
 }
 
-struct Sha256Writer(Sha256);
+struct Sha256Writer {
+    hasher: Sha256,
+    buf: [u8; 512],
+    pos: usize,
+}
+
+impl Sha256Writer {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            buf: [0u8; 512],
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn flush_buf(&mut self) {
+        if self.pos > 0 {
+            self.hasher.update(&self.buf[..self.pos]);
+            self.pos = 0;
+        }
+    }
+
+    #[inline]
+    fn finish_hex(mut self) -> String {
+        self.flush_buf();
+        let digest = self.hasher.finalize();
+        let mut hex_buf = [0u8; 64];
+        hex::encode_to_slice(digest, &mut hex_buf).expect("32-byte digest encodes to 64 hex bytes");
+        String::from_utf8(hex_buf.to_vec()).expect("hex output is valid ASCII/UTF-8")
+    }
+}
 
 impl std::io::Write for Sha256Writer {
     #[inline]
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let len = data.len();
+        if self.pos + len <= self.buf.len() {
+            self.buf[self.pos..self.pos + len].copy_from_slice(data);
+            self.pos += len;
+        } else {
+            self.flush_buf();
+            if len <= self.buf.len() {
+                self.buf[..len].copy_from_slice(data);
+                self.pos = len;
+            } else {
+                self.hasher.update(data);
+            }
+        }
+        Ok(len)
     }
 
     #[inline]
     fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_buf();
         Ok(())
     }
 }
 
 #[inline]
 fn sha256_json_hex<T: Serialize>(value: &T) -> String {
-    let mut writer = Sha256Writer(Sha256::new());
+    let mut writer = Sha256Writer::new();
     serde_json::to_writer(&mut writer, value).expect("canonical JSON serialization failed");
-    hex::encode(writer.0.finalize())
+    writer.finish_hex()
 }
 
 /// Computes the deterministic SHA-256 hash-chain digest for a `ledger` row.

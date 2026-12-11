@@ -99,6 +99,25 @@ pub struct FlipReceipt {
     pub commitment_hash: Option<String>,
 }
 
+#[derive(Serialize)]
+struct FlipReceiptClaimsRef<'a> {
+    iss: &'a str,
+    iat: u64,
+    ledger_id: i32,
+    principal: &'a str,
+    result: &'a str,
+    quantum_bit: u8,
+    environment: &'a str,
+    cost_usd: &'a str,
+    policy_tier: &'a str,
+    prev_hash: &'a str,
+    entry_hash: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_nonce: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_hash: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn issue_flip_receipt(
     alg: SigningAlg,
@@ -121,23 +140,24 @@ pub fn issue_flip_receipt(
     let commitment_hash =
         client_nonce.map(|nonce| compute_commitment_hash(entry_hash, nonce, result));
 
-    let claims = FlipReceiptClaims {
-        iss: DEFAULT_LOCAL_ISSUER.to_string(),
+    let claims = FlipReceiptClaimsRef {
+        iss: DEFAULT_LOCAL_ISSUER,
         iat,
         ledger_id,
-        principal: principal.to_string(),
-        result: result.to_string(),
+        principal,
+        result,
         quantum_bit,
-        environment: environment.to_string(),
-        cost_usd: cost_usd.to_string(),
-        policy_tier: policy_tier.to_string(),
-        prev_hash: prev_hash.to_string(),
-        entry_hash: entry_hash.to_string(),
-        client_nonce: client_nonce.map(|s| s.to_string()),
-        commitment_hash: commitment_hash.clone(),
+        environment,
+        cost_usd,
+        policy_tier,
+        prev_hash,
+        entry_hash,
+        client_nonce,
+        commitment_hash: commitment_hash.as_deref(),
     };
 
-    let payload_bytes = serde_json::to_vec(&claims)
+    let mut payload_bytes = Vec::with_capacity(512);
+    serde_json::to_writer(&mut payload_bytes, &claims)
         .map_err(|e| ReceiptError::Serialization(e.to_string()))?;
     let ring = KeyRing::global();
     let token = ring.sign_jws(alg, JWT_TYP_FLIP_RECEIPT, &payload_bytes)?;
@@ -154,7 +174,7 @@ pub fn issue_flip_receipt(
         ledger_id,
         prev_hash: prev_hash.to_string(),
         entry_hash: entry_hash.to_string(),
-        client_nonce: claims.client_nonce,
+        client_nonce: client_nonce.map(str::to_string),
         commitment_hash,
     })
 }

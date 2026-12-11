@@ -296,6 +296,9 @@ pub fn simulate_coin_flip() -> u8 {
 /// Simulates `count` independent Hadamard coin flips while reusing the prepared
 /// superposition probability and a single thread-local RNG handle.
 ///
+/// For an equal `|+⟩` superposition (`|α₀|² == 0.5`), unpacks 64 independent flips per
+/// `RngCore::next_u64` call instead of generating one `f64` per flip.
+///
 /// ```
 /// use enterprise_coin_flip::quantum_simulator::simulate_coin_flips;
 ///
@@ -307,6 +310,30 @@ pub fn simulate_coin_flips(count: usize) -> Vec<u8> {
     let superposition = Qubit::prepare().apply_hadamard();
     let prob_0 = superposition.amplitudes()[0].mag_sq();
     let mut rng = rand::thread_rng();
+
+    if (prob_0 - 0.5).abs() < 1e-12 {
+        let mut results = Vec::with_capacity(count);
+        let full_words = count / 64;
+        for _ in 0..full_words {
+            let mut word = rng.r#gen::<u64>();
+            let mut chunk = [0u8; 64];
+            for slot in &mut chunk {
+                *slot = (word & 1) as u8;
+                word >>= 1;
+            }
+            results.extend_from_slice(&chunk);
+        }
+        let rem = count % 64;
+        if rem > 0 {
+            let mut word = rng.r#gen::<u64>();
+            for _ in 0..rem {
+                results.push((word & 1) as u8);
+                word >>= 1;
+            }
+        }
+        return results;
+    }
+
     (0..count)
         .map(|_| u8::from(rng.r#gen::<f64>() >= prob_0))
         .collect()

@@ -84,45 +84,92 @@ impl fmt::Debug for Sha257Digest {
     }
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[derive(Clone, Copy)]
+struct SaltTemplate {
+    buf: [u8; 144],
+    len: usize,
+}
+
+const fn build_salt_template(salt: &[u8]) -> SaltTemplate {
+    assert!(salt.len() >= 64 && salt.len() <= 80);
+    let mut buf = [0u8; 144];
+    let mut idx = 0;
+    while idx < 64 {
+        buf[idx * 2 + 1] = salt[idx];
+        idx += 1;
+    }
+    let mut tail = 64;
+    while tail < salt.len() {
+        buf[64 + tail] = salt[tail];
+        tail += 1;
+    }
+    SaltTemplate {
+        buf,
+        len: 64 + salt.len(),
+    }
+}
+
+const PREINTERLEAVED_SALTS: [SaltTemplate; 10] = [
+    build_salt_template(STUPID_SALTS[0]),
+    build_salt_template(STUPID_SALTS[1]),
+    build_salt_template(STUPID_SALTS[2]),
+    build_salt_template(STUPID_SALTS[3]),
+    build_salt_template(STUPID_SALTS[4]),
+    build_salt_template(STUPID_SALTS[5]),
+    build_salt_template(STUPID_SALTS[6]),
+    build_salt_template(STUPID_SALTS[7]),
+    build_salt_template(STUPID_SALTS[8]),
+    build_salt_template(STUPID_SALTS[9]),
+];
+
+#[inline]
+fn write_hex_reversed_suffix_strided(digest: &[u8; 32], dst: &mut [u8; 144]) {
+    for (i, &byte) in digest[..28].iter().enumerate() {
+        dst[i * 4] = HEX_LOWER[(byte >> 4) as usize];
+        dst[i * 4 + 2] = HEX_LOWER[(byte & 0x0f) as usize];
+    }
+    for k in 0..4 {
+        let byte = digest[31 - k];
+        dst[112 + k * 4] = HEX_LOWER[(byte & 0x0f) as usize];
+        dst[112 + k * 4 + 2] = HEX_LOWER[(byte >> 4) as usize];
+    }
+}
+
 #[inline]
 fn sha256_hex_reversed_suffix(input: &[u8], hex_buf: &mut [u8; 64]) {
-    let digest = Sha256::digest(input);
-    hex::encode_to_slice(digest, hex_buf).expect("32-byte digest encodes to 64 hex bytes");
-    // Hex digits are strictly ASCII, so reversing the last 8 bytes matches reversing 8 chars.
-    hex_buf[56..64].reverse();
+    let digest: [u8; 32] = Sha256::digest(input).into();
+    for (i, &byte) in digest[..28].iter().enumerate() {
+        hex_buf[i * 2] = HEX_LOWER[(byte >> 4) as usize];
+        hex_buf[i * 2 + 1] = HEX_LOWER[(byte & 0x0f) as usize];
+    }
+    for k in 0..4 {
+        let byte = digest[31 - k];
+        hex_buf[56 + k * 2] = HEX_LOWER[(byte & 0x0f) as usize];
+        hex_buf[56 + k * 2 + 1] = HEX_LOWER[(byte >> 4) as usize];
+    }
 }
 
 /// Computes the 35-round interleaved SHA-257 digest directly into a stack-allocated [`Sha257Digest`]
-/// with zero heap allocations.
+/// with zero heap allocations, using compile-time pre-interleaved salt templates.
 #[must_use]
 pub fn sha257sum_digest(data: &str) -> Sha257Digest {
-    let mut hex_buf = [0u8; 64];
-    let mut interleaved_buf = [0u8; 256];
-    let mut current: &[u8] = data.as_bytes();
+    let mut templates = PREINTERLEAVED_SALTS;
 
-    for salt in STUPID_SALTS.iter().cycle().take(35) {
-        sha256_hex_reversed_suffix(current, &mut hex_buf);
+    // Round 0 hashes the caller input directly.
+    let mut digest: [u8; 32] = Sha256::digest(data.as_bytes()).into();
+    write_hex_reversed_suffix_strided(&digest, &mut templates[0].buf);
 
-        let min_len = hex_buf.len().min(salt.len());
-        let mut len = 0;
-        for idx in 0..min_len {
-            interleaved_buf[len] = hex_buf[idx];
-            interleaved_buf[len + 1] = salt[idx];
-            len += 2;
-        }
-        if hex_buf.len() > min_len {
-            let rem = &hex_buf[min_len..];
-            interleaved_buf[len..len + rem.len()].copy_from_slice(rem);
-            len += rem.len();
-        } else if salt.len() > min_len {
-            let rem = &salt[min_len..];
-            interleaved_buf[len..len + rem.len()].copy_from_slice(rem);
-            len += rem.len();
-        }
-        current = &interleaved_buf[..len];
+    for round in 1..35 {
+        let prev = &templates[(round - 1) % 10];
+        digest = Sha256::digest(&prev.buf[..prev.len]).into();
+        write_hex_reversed_suffix_strided(&digest, &mut templates[round % 10].buf);
     }
 
-    sha256_hex_reversed_suffix(current, &mut hex_buf);
+    let last = &templates[34 % 10];
+    let mut hex_buf = [0u8; 64];
+    sha256_hex_reversed_suffix(&last.buf[..last.len], &mut hex_buf);
     Sha257Digest(hex_buf)
 }
 

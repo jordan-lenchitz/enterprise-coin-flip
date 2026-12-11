@@ -431,26 +431,60 @@ impl KeyRing {
         token: &str,
         expected_typ: Option<&str>,
     ) -> Result<(JwsHeader, Vec<u8>), KeyError> {
-        let (header_b64, payload_b64, sig_b64, header, header_alg) =
-            parse_and_validate_jws(token, expected_typ)?;
+        let (header_b64, payload_b64, sig_b64) = split_jws_segments(token)?;
 
-        if let Some(kid) = header.kid.as_deref() {
-            let expected_kid_alg = if kid == self.ed25519_kid {
-                SigningAlg::EdDsa
-            } else if kid == self.rsa_kid {
-                SigningAlg::Rs256
-            } else {
-                return Err(KeyError::UnknownKeyId(kid.to_string()));
-            };
+        // Zero-parse fast path when the base64url header matches one of our cached headers.
+        let cached_match = if header_b64 == self.ed25519_jwt_header_b64 {
+            Some((SigningAlg::EdDsa, JWT_TYP_ACCESS_TOKEN, self.ed25519_kid.as_str()))
+        } else if header_b64 == self.ed25519_receipt_header_b64 {
+            Some((SigningAlg::EdDsa, JWT_TYP_FLIP_RECEIPT, self.ed25519_kid.as_str()))
+        } else if header_b64 == self.rsa_jwt_header_b64 {
+            Some((SigningAlg::Rs256, JWT_TYP_ACCESS_TOKEN, self.rsa_kid.as_str()))
+        } else if header_b64 == self.rsa_receipt_header_b64 {
+            Some((SigningAlg::Rs256, JWT_TYP_FLIP_RECEIPT, self.rsa_kid.as_str()))
+        } else {
+            None
+        };
 
-            if expected_kid_alg != header_alg {
-                return Err(KeyError::AlgorithmConfusion {
-                    header_alg,
-                    kid: kid.to_string(),
-                    key_alg: expected_kid_alg.as_str().to_string(),
+        let (header, header_alg) = if let Some((alg, typ, kid)) = cached_match {
+            if let Some(required_typ) = expected_typ
+                && typ != required_typ
+            {
+                return Err(KeyError::UnexpectedTyp {
+                    found: Some(typ.to_string()),
+                    expected: required_typ.to_string(),
                 });
             }
-        }
+            (
+                JwsHeader {
+                    alg: alg.as_str().to_string(),
+                    typ: Some(typ.to_string()),
+                    kid: Some(kid.to_string()),
+                },
+                alg,
+            )
+        } else {
+            let (header, header_alg) = parse_and_validate_header(header_b64, expected_typ)?;
+
+            if let Some(kid) = header.kid.as_deref() {
+                let expected_kid_alg = if kid == self.ed25519_kid {
+                    SigningAlg::EdDsa
+                } else if kid == self.rsa_kid {
+                    SigningAlg::Rs256
+                } else {
+                    return Err(KeyError::UnknownKeyId(kid.to_string()));
+                };
+
+                if expected_kid_alg != header_alg {
+                    return Err(KeyError::AlgorithmConfusion {
+                        header_alg,
+                        kid: kid.to_string(),
+                        key_alg: expected_kid_alg.as_str().to_string(),
+                    });
+                }
+            }
+            (header, header_alg)
+        };
 
         let signing_input = &token.as_bytes()[..header_b64.len() + 1 + payload_b64.len()];
         match header_alg {
@@ -523,30 +557,38 @@ pub fn public_key_from_jwk(jwk: &Jwk) -> Result<(SigningAlg, PublicVerifyKey), K
     }
 }
 
-fn parse_and_validate_jws<'a>(
-    token: &'a str,
-    expected_typ: Option<&str>,
-) -> Result<(&'a str, &'a str, &'a str, JwsHeader, SigningAlg), KeyError> {
-    let (header_b64, payload_b64, sig_b64) = {
-        let mut parts = token.split('.');
-        match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(h), Some(p), Some(s), None)
-                if !h.is_empty() && !p.is_empty() && !s.is_empty() =>
-            {
-                (h, p, s)
-            }
-            _ => {
-                return Err(KeyError::MalformedJws(
-                    "Malformed JWS: expected 3 non-empty dot-separated segments",
-                ));
-            }
+#[inline]
+fn split_jws_segments(token: &str) -> Result<(&str, &str, &str), KeyError> {
+    let mut parts = token.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(h), Some(p), Some(s), None) if !h.is_empty() && !p.is_empty() && !s.is_empty() => {
+            Ok((h, p, s))
         }
+        _ => Err(KeyError::MalformedJws(
+            "Malformed JWS: expected 3 non-empty dot-separated segments",
+        )),
+    }
+}
+
+fn parse_and_validate_header(
+    header_b64: &str,
+    expected_typ: Option<&str>,
+) -> Result<(JwsHeader, SigningAlg), KeyError> {
+    let mut stack_buf = [0u8; 256];
+    let heap_buf;
+    let header_bytes: &[u8] = if header_b64.len() <= 340 {
+        let len = URL_SAFE_NO_PAD
+            .decode_slice(header_b64, &mut stack_buf)
+            .map_err(|_| KeyError::MalformedJws("Malformed JWS header base64url"))?;
+        &stack_buf[..len]
+    } else {
+        heap_buf = URL_SAFE_NO_PAD
+            .decode(header_b64)
+            .map_err(|_| KeyError::MalformedJws("Malformed JWS header base64url"))?;
+        &heap_buf
     };
 
-    let header_bytes = URL_SAFE_NO_PAD
-        .decode(header_b64)
-        .map_err(|_| KeyError::MalformedJws("Malformed JWS header base64url"))?;
-    let header: JwsHeader = serde_json::from_slice(&header_bytes)
+    let header: JwsHeader = serde_json::from_slice(header_bytes)
         .map_err(|_| KeyError::MalformedJws("Malformed JWS header JSON"))?;
 
     // Strict asymmetric algorithm pinning: reject 'none', 'HS256', or unknown algorithms.
@@ -565,6 +607,15 @@ fn parse_and_validate_jws<'a>(
         });
     }
 
+    Ok((header, header_alg))
+}
+
+fn parse_and_validate_jws<'a>(
+    token: &'a str,
+    expected_typ: Option<&str>,
+) -> Result<(&'a str, &'a str, &'a str, JwsHeader, SigningAlg), KeyError> {
+    let (header_b64, payload_b64, sig_b64) = split_jws_segments(token)?;
+    let (header, header_alg) = parse_and_validate_header(header_b64, expected_typ)?;
     Ok((header_b64, payload_b64, sig_b64, header, header_alg))
 }
 
@@ -573,11 +624,17 @@ fn verify_ed25519_signature(
     signing_input: &[u8],
     sig_b64: &str,
 ) -> Result<(), KeyError> {
-    let sig_bytes = URL_SAFE_NO_PAD
-        .decode(sig_b64)
+    if sig_b64.len() > 88 {
+        return Err(KeyError::InvalidSignature(SigningAlg::EdDsa));
+    }
+    let mut sig_buf = [0u8; 72];
+    let len = URL_SAFE_NO_PAD
+        .decode_slice(sig_b64, &mut sig_buf)
         .map_err(|_| KeyError::MalformedJws("Malformed JWS signature base64url"))?;
-    let sig = Ed25519Signature::from_slice(&sig_bytes)
+    let sig_arr: [u8; 64] = sig_buf[..len]
+        .try_into()
         .map_err(|_| KeyError::InvalidSignature(SigningAlg::EdDsa))?;
+    let sig = Ed25519Signature::from_bytes(&sig_arr);
     verifying_key
         .verify_strict(signing_input, &sig)
         .map_err(|_| KeyError::InvalidSignature(SigningAlg::EdDsa))
@@ -588,10 +645,20 @@ fn verify_rsa_signature(
     signing_input: &[u8],
     sig_b64: &str,
 ) -> Result<(), KeyError> {
-    let sig_bytes = URL_SAFE_NO_PAD
-        .decode(sig_b64)
-        .map_err(|_| KeyError::MalformedJws("Malformed JWS signature base64url"))?;
-    let sig = RsaSignature::try_from(sig_bytes.as_slice())
+    let mut stack_buf = [0u8; 264];
+    let heap_buf;
+    let sig_bytes: &[u8] = if sig_b64.len() <= 344 {
+        let len = URL_SAFE_NO_PAD
+            .decode_slice(sig_b64, &mut stack_buf)
+            .map_err(|_| KeyError::MalformedJws("Malformed JWS signature base64url"))?;
+        &stack_buf[..len]
+    } else {
+        heap_buf = URL_SAFE_NO_PAD
+            .decode(sig_b64)
+            .map_err(|_| KeyError::MalformedJws("Malformed JWS signature base64url"))?;
+        &heap_buf
+    };
+    let sig = RsaSignature::try_from(sig_bytes)
         .map_err(|_| KeyError::InvalidSignature(SigningAlg::Rs256))?;
     verifying_key
         .verify(signing_input, &sig)
