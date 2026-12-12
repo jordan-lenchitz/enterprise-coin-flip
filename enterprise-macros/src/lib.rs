@@ -333,7 +333,10 @@ mod tests {
         let err = syn::parse_str::<AuditArgs>(r#"soc2 = "CC6.1", tier = "qpu", bogus = "x""#)
             .err()
             .expect("unknown key should fail");
-        assert!(err.to_string().contains("unknown enterprise_audited attribute `bogus`"));
+        assert!(
+            err.to_string()
+                .contains("unknown enterprise_audited attribute `bogus`")
+        );
     }
 
     #[test]
@@ -341,7 +344,10 @@ mod tests {
         let err = syn::parse_str::<AuditArgs>(r#"soc2 = "NOT_A_CONTROL", tier = "qpu""#)
             .err()
             .expect("invalid SOC 2 code should fail");
-        assert!(err.to_string().contains("invalid SOC 2 Trust Services Criteria code"));
+        assert!(
+            err.to_string()
+                .contains("invalid SOC 2 Trust Services Criteria code")
+        );
 
         let dup_err =
             syn::parse_str::<AuditArgs>(r#"soc2 = "CC6.1", soc2 = "CC7.2", tier = "qpu""#)

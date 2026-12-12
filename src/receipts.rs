@@ -1,5 +1,5 @@
-use actix_web::{post, web, HttpResponse, Responder};
-use prometheus::{register_int_counter_vec, IntCounterVec};
+use actix_web::{HttpResponse, Responder, post, web};
+use prometheus::{IntCounterVec, register_int_counter_vec};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::error::Error;
@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, instrument, warn};
 
 use crate::iam::DEFAULT_LOCAL_ISSUER;
-use crate::keys::{JwsHeader, KeyError, KeyRing, SigningAlg, JWT_TYP_FLIP_RECEIPT};
+use crate::keys::{JWT_TYP_FLIP_RECEIPT, JwsHeader, KeyError, KeyRing, SigningAlg};
 use crate::ledger::{compute_commitment_hash, compute_ledger_entry_hash};
 
 /// Structured errors for signed flip receipt issuance and offline verification.

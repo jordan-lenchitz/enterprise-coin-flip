@@ -5,16 +5,20 @@ WORKDIR /app
 # Cache Cargo workspace dependency compilation separately from application source edits
 COPY Cargo.toml Cargo.lock ./
 COPY enterprise-macros ./enterprise-macros
-RUN mkdir src && echo "fn main() {}" > src/main.rs \
+RUN mkdir -p src benches \
+    && echo "fn main() {}" > src/main.rs \
+    && echo "fn main() {}" > benches/perf.rs \
     && cargo build --release \
-    && rm -rf src target/release/enterprise-coin-flip target/release/deps/enterprise_coin_flip*
+    && rm -rf src benches target/release/enterprise-coin-flip target/release/deps/enterprise_coin_flip*
 
 COPY . .
 RUN cargo build --release
 
 # Final stage (hardened non-root runtime, zero libssl3 dependency)
 FROM debian:bookworm-slim
+# hadolint ignore=DL3008
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 appuser \

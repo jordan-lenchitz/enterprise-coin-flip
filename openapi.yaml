@@ -9,6 +9,7 @@ servers:
 paths:
   /:
     get:
+      operationId: getUiDashboard
       summary: get the ui dashboard
       description: returns an interactive html dashboard that reports physical qubit reservation status and cryogenic temperature lock status.
       responses:
@@ -20,6 +21,7 @@ paths:
                 type: string
   /flip:
     post:
+      operationId: flipCoin
       summary: flip a quantum coin
       description: authenticated endpoint that collapses the wave function of a single qubit using a physical hadamard gate or falls back to local simulation when no ionq api token is provided, anchors the result into the SHA-256 hash-chained ledger, and returns a cryptographically signed JWS receipt.
       security:
@@ -62,6 +64,7 @@ paths:
           description: hardware/simulator error
   /flip/batch:
     post:
+      operationId: flipCoinBatch
       summary: batch flip quantum coins
       description: authenticated endpoint that evaluates RBAC/ABAC batch shot quotas and submits a batch of quantum flips asynchronously.
       security:
@@ -90,6 +93,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
   /metrics:
     get:
+      operationId: getMetrics
       summary: get prometheus metrics
       description: returns prometheus text-format telemetry counters for flip requests, successes by environment, and simulator fallback runs.
       responses:
@@ -101,6 +105,7 @@ paths:
                 type: string
   /healthz:
     get:
+      operationId: getHealthz
       summary: liveness probe
       description: lightweight process liveness check that verifies the http server and event loop are responsive without querying external dependencies.
       responses:
@@ -116,6 +121,7 @@ paths:
                     example: alive
   /readyz:
     get:
+      operationId: getReadyz
       summary: readiness probe
       description: deep readiness check that verifies active database pool connectivity (select 1) within a 2-second timeout before routing traffic.
       responses:
@@ -147,6 +153,7 @@ paths:
                     example: unreachable
   /oauth2/token:
     post:
+      operationId: issueOidcToken
       summary: issue demo asymmetric OIDC access token
       description: issues an asymmetrically signed OIDC Bearer JWT ('EdDSA' [default] or 'RS256') verifiable via /.well-known/jwks.json for Okta Workforce ('executive', 'analyst', 'scim_admin') or Auth0 B2B CIAM ('b2b_partner') personas.
       responses:
@@ -156,6 +163,7 @@ paths:
           description: unsupported signing algorithm requested (only EdDSA and RS256 are supported)
   /.well-known/openid-configuration:
     get:
+      operationId: getOpenIdConfiguration
       summary: OIDC discovery metadata
       description: returns supported issuers, token endpoint, public JWKS URI, and asymmetric signing algorithms (EdDSA, RS256).
       responses:
@@ -163,6 +171,7 @@ paths:
           description: OpenID Connect discovery document
   /.well-known/jwks.json:
     get:
+      operationId: getJwks
       summary: public JSON Web Key Set (JWKS)
       description: publishes RFC 7517 / RFC 8037 public-only keys for Ed25519 (OKP / EdDSA) and RSA-2048 (RSA / RS256) signature verification. Never exposes private key material.
       responses:
@@ -170,6 +179,7 @@ paths:
           description: public JWKS document
   /ledger/verify:
     get:
+      operationId: verifyLedger
       summary: verify cryptographic hash-chain integrity of ledger and audit log
       description: walks both ledger and iam_audit_log rows in PostgreSQL, recomputing every SHA-256 chain link to detect tampering or unauthorized mutations under SOX §404 / SOC 2.
       responses:
@@ -179,6 +189,7 @@ paths:
           description: tamper detected in ledger or iam_audit_log hash chain
   /verify-receipt:
     post:
+      operationId: verifyReceipt
       summary: verify a signed quantum flip receipt
       description: publicly verifies the asymmetric JWS signature (EdDSA or RS256) and commit-reveal commitment of a flip receipt and cross-checks its SHA-256 anchor in PostgreSQL.
       requestBody:
@@ -203,6 +214,7 @@ paths:
           description: receipt signature valid but PostgreSQL ledger row is missing or tampered
   /scim/v2/Users:
     get:
+      operationId: listScimUsers
       summary: list SCIM 2.0 users
       description: returns RFC 7644 SCIM 2.0 ListResponse of provisioned accounts, supporting userName eq filter.
       security:
@@ -211,6 +223,7 @@ paths:
         '200':
           description: SCIM 2.0 ListResponse
     post:
+      operationId: createScimUser
       summary: provision Joiner via SCIM 2.0
       description: provisions or updates an enterprise account from Workday/Okta Lifecycle Management and logs a SCIM_JOINER_PROVISIONED audit event.
       security:
@@ -219,7 +232,15 @@ paths:
         '201':
           description: SCIM 2.0 User created
   /scim/v2/Users/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: SCIM 2.0 account identifier
+        schema:
+          type: string
     patch:
+      operationId: patchScimUser
       summary: update Mover or Leaver via SCIM 2.0 PatchOp
       description: applies SCIM 2.0 PatchOp transitions for Mover department/role/costCenter changes or Leaver active=false soft-deprovisioning.
       security:
@@ -228,6 +249,7 @@ paths:
         '200':
           description: updated SCIM 2.0 User
     delete:
+      operationId: deleteScimUser
       summary: soft-deprovision Leaver via SCIM 2.0
       description: marks account active=false, revokes in-flight OIDC tokens immediately, and preserves SOC 2 ledger history.
       security:
@@ -237,6 +259,7 @@ paths:
           description: soft-deprovisioned
   /governance/access-review:
     get:
+      operationId: getGovernanceAccessReview
       summary: Okta Identity Governance (OIG) access review report
       description: returns all accounts, RBAC/ABAC entitlements, cumulative QPU ledger spend, SoD compliance findings, and recent JML audit logs.
       security:
@@ -246,6 +269,7 @@ paths:
           description: OIG access review report
   /governance/certify:
     post:
+      operationId: submitGovernanceCertification
       summary: submit OIG access certification decision
       description: records an APPROVE or REVOKE decision for an account and automatically strips QPU entitlements on REVOKE.
       security:
@@ -255,6 +279,7 @@ paths:
           description: certification recorded
   /governance/dispute-flip:
     post:
+      operationId: disputeQuantumFlip
       summary: contest a collapsed wave function before the Change Advisory Board
       description: enforces Two-Person Integrity (caller cannot countersign their own dispute) and adjudicates 50/50 superposition appeals under Copenhagen interpretation guidelines ($0.00 refunded).
       security:
@@ -267,6 +292,7 @@ paths:
           description: two-person integrity violation
   /meta/compliance-matrix:
     get:
+      operationId: getComplianceMatrix
       summary: compile-time SOC 2 compliance matrix and memory-safety attestation
       description: returns the compile-time inventory of all endpoints annotated with enterprise_audited via the enterprise-macros workspace proc-macro crate, along with rust edition, memory-safety policy, and pure-rust crypto backend metadata.
       responses:

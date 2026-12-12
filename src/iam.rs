@@ -1,6 +1,9 @@
-use actix_web::{get, http::header, http::StatusCode, post, web, HttpRequest, HttpResponse, Responder, ResponseError};
+use actix_web::{
+    HttpRequest, HttpResponse, Responder, ResponseError, get, http::StatusCode, http::header, post,
+    web,
+};
 use base64::Engine as _;
-use prometheus::{register_int_counter_vec, IntCounterVec};
+use prometheus::{IntCounterVec, register_int_counter_vec};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::env;
@@ -13,8 +16,8 @@ use tracing::{info, instrument, warn};
 
 use crate::crypto::sha257sum_digest;
 use crate::keys::{
-    verify_jws_with_jwks, JwkSet, KeyError, KeyRing, SigningAlg, JWT_TYP_ACCESS_TOKEN,
-    JWT_TYP_FLIP_RECEIPT,
+    JWT_TYP_ACCESS_TOKEN, JWT_TYP_FLIP_RECEIPT, JwkSet, KeyError, KeyRing, SigningAlg,
+    verify_jws_with_jwks,
 };
 
 pub static IAM_AUTHN_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
@@ -147,7 +150,10 @@ impl fmt::Display for JwtError {
                 write!(f, "Invalid OIDC audience '{found}'; expected '{expected}'")
             }
             Self::InvalidTyp(typ) => {
-                write!(f, "Invalid JWT 'typ' header '{typ}'; expected 'JWT' or 'at+jwt'")
+                write!(
+                    f,
+                    "Invalid JWT 'typ' header '{typ}'; expected 'JWT' or 'at+jwt'"
+                )
             }
             Self::RemoteJwksFetch(e) => f.write_str(e),
         }
@@ -289,17 +295,14 @@ async fn fetch_remote_jwks(uri: &str) -> Result<JwkSet, JwtError> {
         }
     }
 
-    let resp = jwks_http_client()
-        .get(uri)
-        .send()
-        .await
-        .map_err(|e| {
-            JwtError::RemoteJwksFetch(format!("Failed to fetch remote JWKS from '{uri}': {e}"))
-        })?;
-
-    let jwks: JwkSet = resp.json().await.map_err(|e| {
-        JwtError::RemoteJwksFetch(format!("Failed to parse remote JWKS JSON: {e}"))
+    let resp = jwks_http_client().get(uri).send().await.map_err(|e| {
+        JwtError::RemoteJwksFetch(format!("Failed to fetch remote JWKS from '{uri}': {e}"))
     })?;
+
+    let jwks: JwkSet = resp
+        .json()
+        .await
+        .map_err(|e| JwtError::RemoteJwksFetch(format!("Failed to parse remote JWKS JSON: {e}")))?;
 
     let mut guard = remote_jwks_cache().write().await;
     *guard = Some(CachedJwks {
@@ -518,7 +521,10 @@ pub async fn resolve_principal(
                 .filter(|s| !s.is_empty())
                 .collect();
             for g in &claims.groups {
-                if !roles.iter().any(|existing| existing.eq_ignore_ascii_case(g)) {
+                if !roles
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(g))
+                {
                     roles.push(g.clone());
                 }
             }
@@ -594,9 +600,7 @@ pub async fn resolve_principal(
             roles: claims.groups,
             scopes: claims.scp,
             amr: claims.amr,
-            department: claims
-                .department
-                .unwrap_or_else(|| "Federated".to_string()),
+            department: claims.department.unwrap_or_else(|| "Federated".to_string()),
             cost_center: claims.cost_center.unwrap_or_default(),
             org_id: claims.org_id,
             qpu_entitled: claims.qpu_entitled.unwrap_or(is_exec),
@@ -614,9 +618,7 @@ pub async fn resolve_principal(
         let cred_str = String::from_utf8(decoded).map_err(|_| {
             AuthError::InvalidCredentials("Invalid Basic Auth UTF-8 string".to_string())
         })?;
-        let (username, password) = cred_str
-            .split_once(':')
-            .unwrap_or((cred_str.as_str(), ""));
+        let (username, password) = cred_str.split_once(':').unwrap_or((cred_str.as_str(), ""));
 
         let row = sqlx::query(
             "SELECT id, password_hash, webhook_url, email, active, department, cost_center, roles, qpu_entitled, max_batch_shots, idp_issuer \
@@ -723,13 +725,12 @@ pub struct CabContext {
 }
 
 pub async fn count_consecutive_tails(pool: &sqlx::PgPool, account_id: i32) -> usize {
-    let rows = sqlx::query(
-        "SELECT result FROM ledger WHERE account_id = $1 ORDER BY id DESC LIMIT 10",
-    )
-    .bind(account_id)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    let rows =
+        sqlx::query("SELECT result FROM ledger WHERE account_id = $1 ORDER BY id DESC LIMIT 10")
+            .bind(account_id)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
 
     let mut streak = 0usize;
     for r in rows {
@@ -1010,7 +1011,7 @@ pub struct TokenIssueRequest {
     /// Preset persona ('executive', 'analyst', 'b2b_partner', 'scim_admin', 'governance_admin') or custom subject
     #[serde(default)]
     pub persona: Option<String>,
-    /// Asymmetric signing algorithm ('EdDSA' [default] or 'RS256')
+    /// Asymmetric signing algorithm ('EdDSA' (default) or 'RS256')
     #[serde(default)]
     pub alg: Option<String>,
     #[serde(default)]
@@ -1114,7 +1115,12 @@ pub async fn issue_demo_oidc_token(req: web::Json<TokenIssueRequest>) -> impl Re
             sub: "ceo",
             iss: DEFAULT_OKTA_ISSUER,
             groups: &["Quantum-Executives", "IAM-Governance-Admins"],
-            scp: &["flip:execute", "flip:batch", "qpu:hardware", "governance:review"],
+            scp: &[
+                "flip:execute",
+                "flip:batch",
+                "qpu:hardware",
+                "governance:review",
+            ],
             amr: &["pwd", "mfa", "hwk"],
             dept: "Executive Leadership",
             cc: "CC-1001-EXEC",
@@ -1125,7 +1131,10 @@ pub async fn issue_demo_oidc_token(req: web::Json<TokenIssueRequest>) -> impl Re
     };
 
     let sub = req.sub.clone().unwrap_or_else(|| defaults.sub.to_string());
-    let iss = req.issuer.clone().unwrap_or_else(|| defaults.iss.to_string());
+    let iss = req
+        .issuer
+        .clone()
+        .unwrap_or_else(|| defaults.iss.to_string());
     let groups = req
         .groups
         .clone()

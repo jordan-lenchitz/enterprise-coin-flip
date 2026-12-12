@@ -1,12 +1,14 @@
-use actix_web::{get, post, web, HttpRequest, HttpResponse, Responder};
+use actix_web::{HttpRequest, HttpResponse, Responder, get, post, web};
 use actix_web_httpauth::extractors::basic::BasicAuth;
-use prometheus::{Encoder, TextEncoder, IntCounter, IntCounterVec, register_int_counter, register_int_counter_vec};
+use prometheus::{
+    Encoder, IntCounter, IntCounterVec, TextEncoder, register_int_counter, register_int_counter_vec,
+};
 use serde::Serialize;
 use sqlx::Row;
 use std::env;
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
-use tracing::{info, warn, error, instrument};
+use tracing::{error, info, instrument, warn};
 
 use crate::crypto::sha257sum_digest;
 use crate::iam::{self, AuthError, PolicyDecision};
@@ -31,7 +33,11 @@ pub static FLIP_SUCCESSES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .unwrap()
 });
 pub static SIMULATOR_RUNS: LazyLock<IntCounter> = LazyLock::new(|| {
-    register_int_counter!("simulator_runs_total", "Total number of local simulator runs").unwrap()
+    register_int_counter!(
+        "simulator_runs_total",
+        "Total number of local simulator runs"
+    )
+    .unwrap()
 });
 
 #[derive(Debug, Clone, Default)]
@@ -85,7 +91,8 @@ pub async fn run_quantum_flip_with_config(
     allow_hardware_qpu: bool,
     config: &AppConfig,
 ) -> (u8, String) {
-    let (bit, env) = run_quantum_flip_inner(allow_hardware_qpu, config.ionq_api_key.as_deref()).await;
+    let (bit, env) =
+        run_quantum_flip_inner(allow_hardware_qpu, config.ionq_api_key.as_deref()).await;
     (bit, env.to_string())
 }
 
@@ -138,7 +145,10 @@ async fn run_quantum_flip_inner(
     {
         if let Ok(json) = resp.json::<serde_json::Value>().await {
             if let Some(id) = json["id"].as_str() {
-                info!("Job created! ID: {}. Physical atoms are now being manipulated...", id);
+                info!(
+                    "Job created! ID: {}. Physical atoms are now being manipulated...",
+                    id
+                );
                 let poll_url = format!("https://api.ionq.co/v1/jobs/{}", id);
 
                 for _ in 0..60 {
@@ -177,7 +187,10 @@ async fn run_quantum_flip_inner(
 
     warn!("Polling timed out or failed. Falling back to local pure-Rust simulator.");
     SIMULATOR_RUNS.inc();
-    (quantum_simulator::simulate_coin_flip(), ENV_TIMEOUT_FALLBACK)
+    (
+        quantum_simulator::simulate_coin_flip(),
+        ENV_TIMEOUT_FALLBACK,
+    )
 }
 
 #[derive(Serialize)]
@@ -360,11 +373,12 @@ pub async fn authenticate(auth: &BasicAuth, pool: &sqlx::PgPool) -> Option<(i32,
     let username = auth.user_id();
     let password = auth.password().unwrap_or_default();
 
-    let row = sqlx::query("SELECT id, password_hash, webhook_url FROM accounts WHERE username = $1")
-        .bind(username)
-        .fetch_optional(pool)
-        .await
-        .ok()??;
+    let row =
+        sqlx::query("SELECT id, password_hash, webhook_url FROM accounts WHERE username = $1")
+            .bind(username)
+            .fetch_optional(pool)
+            .await
+            .ok()??;
 
     let id: i32 = row.try_get("id").ok()?;
     let password_hash: String = row.try_get("password_hash").ok()?;
@@ -681,7 +695,11 @@ pub async fn flip_coin_batch(
         }
 
         let results = results.unwrap_or_else(|| quantum_simulator::simulate_coin_flips(count));
-        let total_cost = if !ionq_key.is_empty() && allow_hardware_qpu { 12.42 } else { 0.0 };
+        let total_cost = if !ionq_key.is_empty() && allow_hardware_qpu {
+            12.42
+        } else {
+            0.0
+        };
         let cost_per_shot = total_cost / (count as f64);
 
         let outcomes: Vec<&'static str> = results

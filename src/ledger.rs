@@ -1,5 +1,5 @@
-use actix_web::{get, web, HttpResponse, Responder};
-use prometheus::{register_int_counter_vec, IntCounterVec};
+use actix_web::{HttpResponse, Responder, get, web};
+use prometheus::{IntCounterVec, register_int_counter_vec};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -427,7 +427,8 @@ impl HashChainedRow for AuditChainRow {
     const REASON_BOTH: &'static str = "Broken audit chain link AND payload tampered";
     const REASON_BROKEN_LINK: &'static str =
         "Broken audit chain link (prior audit row modified or deleted)";
-    const REASON_TAMPERED_PAYLOAD: &'static str = "Audit log payload tampered (entry_hash mismatch)";
+    const REASON_TAMPERED_PAYLOAD: &'static str =
+        "Audit log payload tampered (entry_hash mismatch)";
 
     fn id(&self) -> i32 {
         self.id
@@ -507,7 +508,9 @@ fn verify_chain_rows<R: HashChainedRow>(rows: &[R]) -> ChainVerificationSummary 
     }
 }
 
-pub async fn verify_ledger_chain(pool: &sqlx::PgPool) -> Result<ChainVerificationSummary, sqlx::Error> {
+pub async fn verify_ledger_chain(
+    pool: &sqlx::PgPool,
+) -> Result<ChainVerificationSummary, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT id, account_id, environment, TO_CHAR(cost, 'FM999999990.0000') AS cost_canonical, \
                 result, prev_hash, entry_hash, client_nonce \
@@ -535,7 +538,9 @@ pub async fn verify_ledger_chain(pool: &sqlx::PgPool) -> Result<ChainVerificatio
     Ok(verify_chain_rows(&chain_rows))
 }
 
-pub async fn verify_audit_chain(pool: &sqlx::PgPool) -> Result<ChainVerificationSummary, sqlx::Error> {
+pub async fn verify_audit_chain(
+    pool: &sqlx::PgPool,
+) -> Result<ChainVerificationSummary, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT id, account_id, actor, event_type, lifecycle_stage, details, prev_hash, entry_hash \
          FROM iam_audit_log ORDER BY id ASC",
@@ -641,7 +646,10 @@ mod tests {
             Some("nonce-abc"),
         ))
         .unwrap();
-        assert_eq!(entry_hash, hex::encode(Sha256::digest(&expected_entry_canonical)));
+        assert_eq!(
+            entry_hash,
+            hex::encode(Sha256::digest(&expected_entry_canonical))
+        );
 
         let audit_hash = compute_audit_entry_hash(
             GENESIS_HASH,
@@ -661,11 +669,17 @@ mod tests {
             "Executive tier authorized",
         ))
         .unwrap();
-        assert_eq!(audit_hash, hex::encode(Sha256::digest(&expected_audit_canonical)));
+        assert_eq!(
+            audit_hash,
+            hex::encode(Sha256::digest(&expected_audit_canonical))
+        );
 
         let commit_hash = compute_commitment_hash(&entry_hash, "nonce-abc", "HEADS");
         let expected_commit_canonical =
             serde_json::to_vec(&("commit-reveal-v1", &entry_hash, "nonce-abc", "HEADS")).unwrap();
-        assert_eq!(commit_hash, hex::encode(Sha256::digest(&expected_commit_canonical)));
+        assert_eq!(
+            commit_hash,
+            hex::encode(Sha256::digest(&expected_commit_canonical))
+        );
     }
 }

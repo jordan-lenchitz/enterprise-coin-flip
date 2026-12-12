@@ -1,0 +1,45 @@
+# cargo-deny configuration for enterprise-coin-flip
+# Enforces RustSec advisory checks, OSI license allow-list, and the
+# pure-Rust / zero-OpenSSL supply-chain guarantee.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "warn"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "Unlicense",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+    "BSL-1.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+deny = [
+    { crate = "openssl", reason = "Pure-Rust crypto & rustls only — OpenSSL is forbidden" },
+    { crate = "openssl-sys", reason = "Pure-Rust crypto & rustls only — OpenSSL is forbidden" },
+    { crate = "native-tls", reason = "Pure-Rust rustls only — native-tls is forbidden" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

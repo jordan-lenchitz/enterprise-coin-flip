@@ -1,8 +1,8 @@
 use std::io::{self, BufWriter, Write};
-use std::sync::{mpsc, OnceLock};
-use tracing_subscriber::fmt::format::FmtSpan;
+use std::sync::{OnceLock, mpsc};
 use tracing_subscriber::fmt::MakeWriter;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Registry};
+use tracing_subscriber::fmt::format::FmtSpan;
+use tracing_subscriber::{EnvFilter, Registry, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Clone)]
 struct NonBlockingStdout {

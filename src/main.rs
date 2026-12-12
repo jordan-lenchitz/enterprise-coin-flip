@@ -1,4 +1,4 @@
-//! enterprise coin flip 
+//! enterprise coin flip
 //!
 //! this microservice implements a secure high-throughput audited system for executing
 //! 1-bit quantum entropy collapse via the IonQ Aria physical quantum processing unit (QPU)
@@ -8,7 +8,7 @@
 
 use enterprise_coin_flip::{audit, handlers, iam, init_db, ledger, receipts, scim, telemetry};
 
-use actix_web::{web, App, HttpServer};
+use actix_web::{App, HttpServer, web};
 use std::env;
 use tracing::info;
 use tracing_actix_web::TracingLogger;
@@ -16,8 +16,9 @@ use tracing_actix_web::TracingLogger;
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     telemetry::init_telemetry();
-    
-    let db_url = env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://admin:password@localhost:5432/coinflip".to_string());
+
+    let db_url = env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://admin:password@localhost:5432/coinflip".to_string());
     let max_connections: u32 = env::var("DB_MAX_CONNECTIONS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -31,7 +32,9 @@ async fn main() -> std::io::Result<()> {
         .expect("Failed to connect to PostgreSQL");
     info!("Successfully connected to PostgreSQL");
 
-    init_db(&pool).await.expect("Failed to initialize database schema");
+    init_db(&pool)
+        .await
+        .expect("Failed to initialize database schema");
     info!("Database schema verified");
 
     let port = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
@@ -105,7 +108,8 @@ mod tests {
 
     async fn get_test_pool() -> sqlx::PgPool {
         static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-        let db_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://admin:password@localhost:5432/coinflip".to_string());
+        let db_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://admin:password@localhost:5432/coinflip".to_string());
         let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
         INIT.get_or_init(|| async {
             enterprise_coin_flip::init_db(&pool).await.unwrap();
@@ -117,7 +121,12 @@ mod tests {
     #[actix_web::test]
     async fn test_flip_unauthorized() {
         let pool = get_test_pool().await;
-        let app = test::init_service(App::new().app_data(web::Data::new(pool)).service(enterprise_coin_flip::handlers::flip_coin)).await;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool))
+                .service(enterprise_coin_flip::handlers::flip_coin),
+        )
+        .await;
         let req = test::TestRequest::post().uri("/flip").to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), actix_web::http::StatusCode::UNAUTHORIZED);
@@ -126,7 +135,12 @@ mod tests {
     #[actix_web::test]
     async fn test_flip_incorrect_credentials() {
         let pool = get_test_pool().await;
-        let app = test::init_service(App::new().app_data(web::Data::new(pool)).service(enterprise_coin_flip::handlers::flip_coin)).await;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool))
+                .service(enterprise_coin_flip::handlers::flip_coin),
+        )
+        .await;
         let req = test::TestRequest::post()
             .uri("/flip")
             .insert_header((
@@ -172,7 +186,8 @@ mod tests {
 
     #[actix_web::test]
     async fn test_healthz() {
-        let app = test::init_service(App::new().service(enterprise_coin_flip::handlers::healthz)).await;
+        let app =
+            test::init_service(App::new().service(enterprise_coin_flip::handlers::healthz)).await;
         let req = test::TestRequest::get().uri("/healthz").to_request();
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -616,11 +631,12 @@ mod tests {
 
         let mut inserted_count: i64 = 0;
         for _ in 0..40 {
-            inserted_count = sqlx::query_scalar("SELECT COUNT(*) FROM ledger WHERE account_id = $1")
-                .bind(account_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+            inserted_count =
+                sqlx::query_scalar("SELECT COUNT(*) FROM ledger WHERE account_id = $1")
+                    .bind(account_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
             if inserted_count == before_count + 25 {
                 break;
             }
@@ -699,7 +715,9 @@ mod tests {
         assert_eq!(ed_json["alg"], "EdDSA");
         let ed_token = ed_json["access_token"].as_str().unwrap();
         assert!(enterprise_coin_flip::iam::verify_jwt(ed_token).is_ok());
-        assert!(enterprise_coin_flip::keys::verify_jws_with_jwks(ed_token, &jwks, Some("JWT")).is_ok());
+        assert!(
+            enterprise_coin_flip::keys::verify_jws_with_jwks(ed_token, &jwks, Some("JWT")).is_ok()
+        );
 
         // 4. Mint RS256 token and verify offline using published JWKS
         let rsa_resp = test::call_service(
@@ -716,7 +734,9 @@ mod tests {
         assert_eq!(rsa_json["alg"], "RS256");
         let rsa_token = rsa_json["access_token"].as_str().unwrap();
         assert!(enterprise_coin_flip::iam::verify_jwt(rsa_token).is_ok());
-        assert!(enterprise_coin_flip::keys::verify_jws_with_jwks(rsa_token, &jwks, Some("JWT")).is_ok());
+        assert!(
+            enterprise_coin_flip::keys::verify_jws_with_jwks(rsa_token, &jwks, Some("JWT")).is_ok()
+        );
 
         // 5. Requesting HS256 or 'none' at /oauth2/token is rejected with 400
         let hs_req_resp = test::call_service(
@@ -727,7 +747,10 @@ mod tests {
                 .to_request(),
         )
         .await;
-        assert_eq!(hs_req_resp.status(), actix_web::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            hs_req_resp.status(),
+            actix_web::http::StatusCode::BAD_REQUEST
+        );
 
         // 6. Forged HS256 and alg=none tokens are strictly rejected by verify_jwt
         use base64::Engine as _;
@@ -736,8 +759,14 @@ mod tests {
         let none_header = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(br#"{"alg":"none","typ":"JWT"}"#);
         let payload = ed_token.split('.').nth(1).unwrap();
-        assert!(enterprise_coin_flip::iam::verify_jwt(&format!("{}.{}.fakesig", hs_header, payload)).is_err());
-        assert!(enterprise_coin_flip::iam::verify_jwt(&format!("{}.{}.fakesig", none_header, payload)).is_err());
+        assert!(
+            enterprise_coin_flip::iam::verify_jwt(&format!("{}.{}.fakesig", hs_header, payload))
+                .is_err()
+        );
+        assert!(
+            enterprise_coin_flip::iam::verify_jwt(&format!("{}.{}.fakesig", none_header, payload))
+                .is_err()
+        );
     }
 
     #[actix_web::test]
@@ -937,8 +966,7 @@ mod tests {
             Some("forbid(unsafe_code)")
         );
 
-        let body: serde_json::Value =
-            serde_json::from_slice(&test::read_body(resp).await).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&test::read_body(resp).await).unwrap();
         assert_eq!(body["memory_safety"], "#![forbid(unsafe_code)]");
         assert_eq!(body["rust_edition"], "2024");
         assert_eq!(body["total_audited_endpoints"], 5);

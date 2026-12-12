@@ -75,11 +75,7 @@ impl CoinOutcome {
     #[inline]
     #[must_use]
     pub const fn from_bit(bit: u8) -> Self {
-        if bit == 1 {
-            Self::Heads
-        } else {
-            Self::Tails
-        }
+        if bit == 1 { Self::Heads } else { Self::Tails }
     }
 
     #[inline]

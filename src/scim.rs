@@ -1,4 +1,4 @@
-use actix_web::{delete, get, patch, post, web, HttpRequest, HttpResponse, Responder};
+use actix_web::{HttpRequest, HttpResponse, Responder, delete, get, patch, post, web};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::env;
@@ -7,8 +7,8 @@ use tracing::{info, instrument, warn};
 
 use crate::crypto::calculate_sha257sum;
 use crate::iam::{
-    record_iam_audit_event, resolve_principal, IAM_AUTHZ_DECISIONS, OIG_CERTIFICATIONS_TOTAL,
-    SCIM_EVENTS_TOTAL,
+    IAM_AUTHZ_DECISIONS, OIG_CERTIFICATIONS_TOTAL, SCIM_EVENTS_TOTAL, record_iam_audit_event,
+    resolve_principal,
 };
 
 pub const SCIM_USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
@@ -102,8 +102,7 @@ fn scim_error(status: actix_web::http::StatusCode, detail: &str) -> HttpResponse
 fn scim_bearer_token() -> &'static str {
     static TOKEN: OnceLock<String> = OnceLock::new();
     TOKEN.get_or_init(|| {
-        env::var("SCIM_BEARER_TOKEN")
-            .unwrap_or_else(|_| "okta-scim-secret-token-2026".to_string())
+        env::var("SCIM_BEARER_TOKEN").unwrap_or_else(|_| "okta-scim-secret-token-2026".to_string())
     })
 }
 
@@ -308,12 +307,8 @@ pub async fn create_scim_user(
         .unwrap_or_else(|| format!("{}@jordanlenchitz.com", body.user_name));
 
     let ext = body.enterprise.clone().unwrap_or_default();
-    let department = ext
-        .department
-        .unwrap_or_else(|| "Engineering".to_string());
-    let cost_center = ext
-        .cost_center
-        .unwrap_or_else(|| "CC-2000-ENG".to_string());
+    let department = ext.department.unwrap_or_else(|| "Engineering".to_string());
+    let cost_center = ext.cost_center.unwrap_or_else(|| "CC-2000-ENG".to_string());
 
     let roles_vec = if body.roles.is_empty() {
         vec!["Quantum-Analysts".to_string()]
@@ -326,7 +321,9 @@ pub async fn create_scim_user(
         .iter()
         .any(|r| r.eq_ignore_ascii_case("Quantum-Executives"));
     let qpu_entitled = ext.qpu_entitled.unwrap_or(is_exec);
-    let max_batch_shots = ext.max_batch_shots.unwrap_or(if is_exec { 1000 } else { 50 });
+    let max_batch_shots = ext
+        .max_batch_shots
+        .unwrap_or(if is_exec { 1000 } else { 50 });
 
     // Generate deterministic break-glass hash once for SCIM-provisioned accounts
     static DEFAULT_PWD_HASH: OnceLock<String> = OnceLock::new();
@@ -648,10 +645,7 @@ pub struct AccessCertificationRequest {
 /// Okta Identity Governance (OIG) Access Review & Entitlement Report.
 #[get("/governance/access-review")]
 #[instrument(skip(req, pool))]
-pub async fn get_access_review(
-    req: HttpRequest,
-    pool: web::Data<sqlx::PgPool>,
-) -> impl Responder {
+pub async fn get_access_review(req: HttpRequest, pool: web::Data<sqlx::PgPool>) -> impl Responder {
     if let Err(err_resp) = authorize_scim_or_governance(&req, pool.get_ref()).await {
         return err_resp;
     }
@@ -696,10 +690,20 @@ pub async fn get_access_review(
         let total_spend: f64 = r.try_get("total_spend").unwrap_or(0.0);
         let recent_results: Vec<String> = r.try_get("recent_results").unwrap_or_default();
 
-        let role_list: Vec<&str> = roles.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-        let is_exec = role_list.iter().any(|r| r.eq_ignore_ascii_case("Quantum-Executives"));
-        let is_analyst = role_list.iter().any(|r| r.eq_ignore_ascii_case("Quantum-Analysts"));
-        let is_scim_prov = role_list.iter().any(|r| r.eq_ignore_ascii_case("SCIM-Provisioner"));
+        let role_list: Vec<&str> = roles
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let is_exec = role_list
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("Quantum-Executives"));
+        let is_analyst = role_list
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("Quantum-Analysts"));
+        let is_scim_prov = role_list
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("SCIM-Provisioner"));
 
         let consecutive_tails = recent_results
             .iter()

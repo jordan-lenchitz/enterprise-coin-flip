@@ -1,38 +1,132 @@
-name: Test Suite
+name: Enterprise CI Suite
 
 on:
   push:
     branches: [ main ]
     paths:
       - 'src/**'
+      - 'tests/**'
       - 'benches/**'
       - 'db/**'
       - 'infra/**'
+      - 'scripts/**'
       - 'enterprise-macros/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'deny.toml'
+      - 'openapi.yaml'
       - 'Dockerfile'
+      - 'Makefile'
       - '.github/workflows/test.yml'
   pull_request:
     branches: [ main ]
     paths:
       - 'src/**'
+      - 'tests/**'
       - 'benches/**'
       - 'db/**'
       - 'infra/**'
+      - 'scripts/**'
       - 'enterprise-macros/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'deny.toml'
+      - 'openapi.yaml'
       - 'Dockerfile'
+      - 'Makefile'
       - '.github/workflows/test.yml'
+  schedule:
+    # Weekly Monday 06:00 UTC scan to catch newly disclosed Rust/OS CVEs
+    - cron: '0 6 * * 1'
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   DATABASE_URL: "postgresql://admin:password@localhost:5432/coinflip?sslmode=disable"
+  TRIVY_IMAGE: "ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+  HADOLINT_IMAGE: "ghcr.io/hadolint/hadolint:v2.12.0-alpine"
+  VACUUM_IMAGE: "dshanley/vacuum@sha256:36547d5f56870940afddfb29122146c88e0308a338fd2d8bdb40602ff8ca922a"
+  CI_IMAGE: "enterprise-coin-flip:ci"
 
 jobs:
+  rust-lint:
+    name: Rust Format, Clippy & Docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo Dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-lint-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-lint-
+            ${{ runner.os }}-cargo-
+
+      - name: Check Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (Deny Warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check Rustdoc (Deny Warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+
+  supply-chain:
+    name: Supply Chain (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Run cargo-deny (Licenses, Sources, Zero-OpenSSL Ban)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources
+
+  static-gates:
+    name: Dockerfile, OpenAPI & OpenTofu
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Lint Dockerfile (Hadolint)
+        run: docker run --rm -i "${HADOLINT_IMAGE}" hadolint - < Dockerfile
+
+      - name: Lint OpenAPI 3.0 Spec (Vacuum)
+        run: docker run --rm -v "${{ github.workspace }}:/spec:ro" "${VACUUM_IMAGE}" lint --fail-severity error /spec/openapi.yaml
+
+      - name: Set up OpenTofu
+        uses: opentofu/setup-opentofu@v1
+
+      - name: Validate OpenTofu / Terraform
+        working-directory: infra
+        run: |
+          tofu fmt -check -recursive
+          tofu init -backend=false
+          tofu validate
+
   test:
-    name: Test Service
+    name: Workspace Tests, Compile-Fail Proofs & Bench Smoke
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -66,50 +160,156 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Run Tests
-        run: |
-          cargo test --workspace
+      - name: Run Workspace Unit & Integration Tests (incl. OpenAPI Drift & DB Idempotency)
+        run: cargo test --workspace --lib --bins --tests
+
+      - name: Run Doctests & Compile-Fail Proofs (Affine Qubit & SOC 2 Macro)
+        run: cargo test --workspace --doc
 
       - name: Smoke-Test Benchmarks
-        run: |
-          cargo test --bench perf -- --test
+        run: cargo test --bench perf -- --test
 
-  validate-infra:
-    name: Validate OpenTofu / Terraform
+  security-fs:
+    name: Trivy FS Security Scan
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: infra
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - name: Checkout Code
         uses: actions/checkout@v6
 
-      - name: Set up OpenTofu
-        uses: opentofu/setup-opentofu@v1
-
-      - name: Check HCL Formatting
-        run: tofu fmt -check -recursive
-
-      - name: Initialize OpenTofu
-        run: tofu init -backend=false
-
-      - name: Validate Configuration
-        run: tofu validate
-
-  security-scan:
-    name: Trivy Security Scan
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v6
-
-      - name: Run Trivy (SHA-256 Pinned)
+      - name: Run Trivy FS (SHA-256 Pinned)
         run: |
           docker run --rm -v "${{ github.workspace }}:/repo:ro" \
-            ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            "${TRIVY_IMAGE}" \
             fs \
             --scanners vuln,misconfig,secret \
             --severity HIGH,CRITICAL \
             --skip-dirs target \
             --exit-code 1 \
             /repo
+
+      - name: Generate Trivy FS SARIF Report
+        if: always()
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo" \
+            "${TRIVY_IMAGE}" \
+            fs \
+            --scanners vuln,misconfig,secret \
+            --severity HIGH,CRITICAL \
+            --skip-dirs target \
+            --format sarif \
+            --output /repo/trivy-fs.sarif \
+            /repo || true
+
+      - name: Upload Trivy FS SARIF
+        if: always() && hashFiles('trivy-fs.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+  container-pipeline:
+    name: Container Build, Hardening, Trivy Image, SBOM & E2E
+    runs-on: ubuntu-latest
+    needs: [ rust-lint, static-gates ]
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Production Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.CI_IMAGE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify Container Hardening (Zero-OpenSSL, UID 10001, Size Budget)
+        run: ./scripts/ci/hardening-check.sh "${CI_IMAGE}"
+
+      - name: Run Trivy Container Image Scan (SHA-256 Pinned)
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            "${TRIVY_IMAGE}" \
+            image \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
+            "${CI_IMAGE}"
+
+      - name: Generate CycloneDX SBOM
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            -v "${{ github.workspace }}:/out" \
+            "${TRIVY_IMAGE}" \
+            image \
+            --format cyclonedx \
+            --output /out/sbom.cdx.json \
+            "${CI_IMAGE}"
+
+      - name: Upload CycloneDX SBOM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cdx.json
+          retention-days: 30
+
+      - name: Run Full-Stack Containerized E2E Smoke Test
+        run: ./scripts/ci/e2e-smoke.sh "${CI_IMAGE}"
+
+  summary:
+    name: Enterprise CI Scorecard
+    runs-on: ubuntu-latest
+    needs: [ rust-lint, supply-chain, static-gates, test, security-fs, container-pipeline ]
+    if: always()
+    steps:
+      - name: Publish CI Scorecard
+        env:
+          RES_LINT: ${{ needs.rust-lint.result }}
+          RES_DENY: ${{ needs.supply-chain.result }}
+          RES_STATIC: ${{ needs.static-gates.result }}
+          RES_TEST: ${{ needs.test.result }}
+          RES_TRIVY_FS: ${{ needs.security-fs.result }}
+          RES_CONTAINER: ${{ needs.container-pipeline.result }}
+        run: |
+          icon() {
+            case "$1" in
+              success) echo "✅ Pass" ;;
+              failure) echo "❌ Fail" ;;
+              skipped) echo "⏭️ Skipped" ;;
+              cancelled) echo "🚫 Cancelled" ;;
+              *) echo "⚠️ $1" ;;
+            esac
+          }
+
+          {
+            echo "## 🪙 Enterprise Coin Flip — CI/CD Gate Scorecard"
+            echo ""
+            echo "| Gate | Status |"
+            echo "| :--- | :---: |"
+            echo "| Rust Format, Clippy & Rustdoc | $(icon "$RES_LINT") |"
+            echo "| Supply Chain (\`cargo-deny\` / Zero-OpenSSL) | $(icon "$RES_DENY") |"
+            echo "| Dockerfile (Hadolint), OpenAPI & OpenTofu | $(icon "$RES_STATIC") |"
+            echo "| Workspace Tests, Compile-Fail Proofs & Bench Smoke | $(icon "$RES_TEST") |"
+            echo "| Trivy FS Security Scan (SHA-256 Pinned) | $(icon "$RES_TRIVY_FS") |"
+            echo "| Container Build, Hardening, Trivy Image, SBOM & E2E | $(icon "$RES_CONTAINER") |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for res in "$RES_LINT" "$RES_DENY" "$RES_STATIC" "$RES_TEST" "$RES_TRIVY_FS" "$RES_CONTAINER"; do
+            if [[ "$res" != "success" ]]; then
+              echo "One or more CI gates did not succeed." >&2
+              exit 1
+            fi
+          done

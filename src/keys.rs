@@ -1,16 +1,16 @@
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{
-    pkcs8::DecodePrivateKey as _, Signature as Ed25519Signature, SigningKey as Ed25519SigningKey,
-    VerifyingKey as Ed25519VerifyingKey,
+    Signature as Ed25519Signature, SigningKey as Ed25519SigningKey,
+    VerifyingKey as Ed25519VerifyingKey, pkcs8::DecodePrivateKey as _,
 };
 use rand::rngs::OsRng;
 use rsa::{
+    BigUint, RsaPrivateKey, RsaPublicKey,
     pkcs1::DecodeRsaPrivateKey as _,
     pkcs1v15::{
         Signature as RsaSignature, SigningKey as RsaSigningKey, VerifyingKey as RsaVerifyingKey,
     },
     traits::PublicKeyParts as _,
-    BigUint, RsaPrivateKey, RsaPublicKey,
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -59,7 +59,10 @@ impl fmt::Display for KeyError {
             ),
             Self::MalformedJws(msg) => f.write_str(msg),
             Self::UnexpectedTyp { found, expected } => {
-                write!(f, "Unexpected JWS 'typ' header {found:?}; expected '{expected}'")
+                write!(
+                    f,
+                    "Unexpected JWS 'typ' header {found:?}; expected '{expected}'"
+                )
             }
             Self::UnknownKeyId(kid) => write!(f, "Unknown JWS key ID (kid): '{kid}'"),
             Self::AlgorithmConfusion {
@@ -212,7 +215,9 @@ fn load_or_generate_ed25519() -> Ed25519SigningKey {
             let pem = normalize_pem_env(trimmed);
             match Ed25519SigningKey::from_pkcs8_pem(&pem) {
                 Ok(key) => {
-                    info!("Loaded persistent Ed25519 signing key from OIDC_ED25519_PRIVATE_KEY_PEM");
+                    info!(
+                        "Loaded persistent Ed25519 signing key from OIDC_ED25519_PRIVATE_KEY_PEM"
+                    );
                     return key;
                 }
                 Err(e) => {
@@ -391,8 +396,8 @@ impl KeyRing {
                 typ: Some(typ.to_string()),
                 kid: Some(self.kid_for(alg).to_string()),
             };
-            let header_json = serde_json::to_vec(&header)
-                .map_err(|e| KeyError::Serialization(e.to_string()))?;
+            let header_json =
+                serde_json::to_vec(&header).map_err(|e| KeyError::Serialization(e.to_string()))?;
             dynamic_header = URL_SAFE_NO_PAD.encode(&header_json);
             dynamic_header.as_str()
         };
@@ -435,13 +440,29 @@ impl KeyRing {
 
         // Zero-parse fast path when the base64url header matches one of our cached headers.
         let cached_match = if header_b64 == self.ed25519_jwt_header_b64 {
-            Some((SigningAlg::EdDsa, JWT_TYP_ACCESS_TOKEN, self.ed25519_kid.as_str()))
+            Some((
+                SigningAlg::EdDsa,
+                JWT_TYP_ACCESS_TOKEN,
+                self.ed25519_kid.as_str(),
+            ))
         } else if header_b64 == self.ed25519_receipt_header_b64 {
-            Some((SigningAlg::EdDsa, JWT_TYP_FLIP_RECEIPT, self.ed25519_kid.as_str()))
+            Some((
+                SigningAlg::EdDsa,
+                JWT_TYP_FLIP_RECEIPT,
+                self.ed25519_kid.as_str(),
+            ))
         } else if header_b64 == self.rsa_jwt_header_b64 {
-            Some((SigningAlg::Rs256, JWT_TYP_ACCESS_TOKEN, self.rsa_kid.as_str()))
+            Some((
+                SigningAlg::Rs256,
+                JWT_TYP_ACCESS_TOKEN,
+                self.rsa_kid.as_str(),
+            ))
         } else if header_b64 == self.rsa_receipt_header_b64 {
-            Some((SigningAlg::Rs256, JWT_TYP_FLIP_RECEIPT, self.rsa_kid.as_str()))
+            Some((
+                SigningAlg::Rs256,
+                JWT_TYP_FLIP_RECEIPT,
+                self.rsa_kid.as_str(),
+            ))
         } else {
             None
         };
@@ -525,17 +546,20 @@ pub fn public_key_from_jwk(jwk: &Jwk) -> Result<(SigningAlg, PublicVerifyKey), K
                     "Invalid Ed25519 public key length; expected 32 bytes".to_string(),
                 )
             })?;
-            let vk = Ed25519VerifyingKey::from_bytes(&key_bytes)
-                .map_err(|e| KeyError::InvalidJwk(format!("Invalid Ed25519 public key bytes: {e}")))?;
+            let vk = Ed25519VerifyingKey::from_bytes(&key_bytes).map_err(|e| {
+                KeyError::InvalidJwk(format!("Invalid Ed25519 public key bytes: {e}"))
+            })?;
             Ok((SigningAlg::EdDsa, PublicVerifyKey::Ed25519(vk)))
         }
         "RSA" => {
-            let n_b64 = jwk.n.as_deref().ok_or_else(|| {
-                KeyError::InvalidJwk("RSA JWK missing 'n' modulus".to_string())
-            })?;
-            let e_b64 = jwk.e.as_deref().ok_or_else(|| {
-                KeyError::InvalidJwk("RSA JWK missing 'e' exponent".to_string())
-            })?;
+            let n_b64 = jwk
+                .n
+                .as_deref()
+                .ok_or_else(|| KeyError::InvalidJwk("RSA JWK missing 'n' modulus".to_string()))?;
+            let e_b64 = jwk
+                .e
+                .as_deref()
+                .ok_or_else(|| KeyError::InvalidJwk("RSA JWK missing 'e' exponent".to_string()))?;
             let n_bytes = URL_SAFE_NO_PAD.decode(n_b64).map_err(|_| {
                 KeyError::InvalidJwk("Malformed base64url in RSA JWK 'n'".to_string())
             })?;

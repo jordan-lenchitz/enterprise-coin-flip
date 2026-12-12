@@ -1,9 +1,11 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use enterprise_coin_flip::crypto::calculate_sha257sum;
-use enterprise_coin_flip::iam::{mint_jwt, verify_jwt, OidcClaims, DEFAULT_AUDIENCE, DEFAULT_LOCAL_ISSUER};
-use enterprise_coin_flip::keys::{KeyRing, SigningAlg, JWT_TYP_ACCESS_TOKEN};
+use enterprise_coin_flip::iam::{
+    DEFAULT_AUDIENCE, DEFAULT_LOCAL_ISSUER, OidcClaims, mint_jwt, verify_jwt,
+};
+use enterprise_coin_flip::keys::{JWT_TYP_ACCESS_TOKEN, KeyRing, SigningAlg};
 use enterprise_coin_flip::ledger::{
-    compute_audit_entry_hash, compute_commitment_hash, compute_ledger_entry_hash, GENESIS_HASH,
+    GENESIS_HASH, compute_audit_entry_hash, compute_commitment_hash, compute_ledger_entry_hash,
 };
 use enterprise_coin_flip::quantum_simulator::simulate_coin_flips;
 use enterprise_coin_flip::receipts::{issue_flip_receipt, verify_flip_receipt_signature};
@@ -34,23 +36,15 @@ fn bench_keys_and_jwt(c: &mut Criterion) {
 
     c.bench_function("keys/sign_jws_eddsa", |b| {
         b.iter(|| {
-            ring.sign_jws(
-                SigningAlg::EdDsa,
-                JWT_TYP_ACCESS_TOKEN,
-                black_box(payload),
-            )
-            .unwrap()
+            ring.sign_jws(SigningAlg::EdDsa, JWT_TYP_ACCESS_TOKEN, black_box(payload))
+                .unwrap()
         })
     });
 
     c.bench_function("keys/sign_jws_rs256", |b| {
         b.iter(|| {
-            ring.sign_jws(
-                SigningAlg::Rs256,
-                JWT_TYP_ACCESS_TOKEN,
-                black_box(payload),
-            )
-            .unwrap()
+            ring.sign_jws(SigningAlg::Rs256, JWT_TYP_ACCESS_TOKEN, black_box(payload))
+                .unwrap()
         })
     });
 
@@ -163,13 +157,7 @@ fn bench_ledger_hashing(c: &mut Criterion) {
     });
 
     c.bench_function("ledger/compute_commitment_hash", |b| {
-        b.iter(|| {
-            compute_commitment_hash(
-                black_box(GENESIS_HASH),
-                "nonce-12345",
-                "HEADS",
-            )
-        })
+        b.iter(|| compute_commitment_hash(black_box(GENESIS_HASH), "nonce-12345", "HEADS"))
     });
 
     c.bench_function("ledger/chain_1000_entries", |b| {

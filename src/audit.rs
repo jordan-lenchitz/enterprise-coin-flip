@@ -33,9 +33,8 @@ pub struct ComplianceMatrixResponse {
 /// assert!(endpoints.iter().any(|e| e.path == "/flip" && e.method == "POST"));
 /// ```
 pub fn collect_audited_endpoints() -> Vec<AuditedEndpoint> {
-    let mut endpoints: Vec<AuditedEndpoint> = inventory::iter::<AuditedEndpoint>()
-        .copied()
-        .collect();
+    let mut endpoints: Vec<AuditedEndpoint> =
+        inventory::iter::<AuditedEndpoint>().copied().collect();
     endpoints.sort_by(|a, b| a.path.cmp(b.path).then_with(|| a.method.cmp(b.method)));
     endpoints
 }

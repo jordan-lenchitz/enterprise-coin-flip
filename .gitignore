@@ -56,3 +56,7 @@ override.tf.json
 .terraformrc
 terraform.rc
 .tofurc
+
+# CI / Security artifacts
+sbom.cdx.json
+trivy-*.sarif
