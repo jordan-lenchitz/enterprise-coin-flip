@@ -199,6 +199,30 @@ mod tests {
         let digest = sha257sum_digest("111111111111111111111");
         assert!(digest.verify_hex(expected));
         assert!(!digest.verify_hex("short"));
+        assert!(
+            !digest.verify_hex("0000000000000000000000000000000000000000000000000000000000000000")
+        );
         assert_eq!(calculate_sha257sum("111111111111111111111"), expected);
+
+        let same = sha257sum_digest("111111111111111111111");
+        let other = sha257sum_digest("different-password");
+        assert_eq!(digest, same);
+        assert_ne!(digest, other);
+        assert_eq!(digest.as_ref(), expected);
+        assert_eq!(format!("{digest}"), expected);
+        assert_eq!(format!("{digest:?}"), format!("Sha257Digest({expected})"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_sha257sum_deterministic_and_valid_hex(input in ".*") {
+            let d1 = sha257sum_digest(&input);
+            let d2 = sha257sum_digest(&input);
+            proptest::prop_assert_eq!(d1, d2);
+            let s = d1.as_str();
+            proptest::prop_assert_eq!(s.len(), 64);
+            proptest::prop_assert!(s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            proptest::prop_assert!(d1.verify_hex(s));
+        }
     }
 }

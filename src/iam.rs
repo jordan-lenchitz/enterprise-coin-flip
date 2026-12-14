@@ -1245,3 +1245,324 @@ pub async fn openid_configuration() -> impl Responder {
 pub async fn jwks_endpoint() -> impl Responder {
     HttpResponse::Ok().json(KeyRing::global().jwks_ref())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{App, test as actix_test};
+
+    fn make_principal() -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            account_id: 1,
+            username: "ceo".to_string(),
+            email: "ceo@jordanlenchitz.com".to_string(),
+            roles: vec!["Quantum-Executives".to_string()],
+            scopes: vec!["flip:execute".to_string()],
+            amr: vec!["pwd".to_string(), "mfa".to_string()],
+            department: "Executive".to_string(),
+            cost_center: "CC-1001-EXEC".to_string(),
+            org_id: None,
+            qpu_entitled: true,
+            max_batch_shots: 100,
+            auth_method: "oidc_jwt".to_string(),
+            issuer: DEFAULT_OKTA_ISSUER.to_string(),
+            webhook_url: String::new(),
+        }
+    }
+
+    fn make_valid_claims() -> OidcClaims {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        OidcClaims {
+            sub: "ceo".to_string(),
+            iss: DEFAULT_LOCAL_ISSUER.to_string(),
+            aud: DEFAULT_AUDIENCE.to_string(),
+            exp: now + 3600,
+            iat: now,
+            email: Some("ceo@jordanlenchitz.com".to_string()),
+            groups: vec!["Quantum-Executives".to_string()],
+            scp: vec!["flip:execute".to_string()],
+            amr: vec!["pwd".to_string(), "mfa".to_string()],
+            department: Some("Executive".to_string()),
+            cost_center: Some("CC-1001-EXEC".to_string()),
+            org_id: None,
+            qpu_entitled: Some(true),
+            max_batch_shots: Some(100),
+        }
+    }
+
+    #[test]
+    fn test_jwt_and_auth_error_display_and_responses() {
+        let jwt_errs = [
+            JwtError::from(KeyError::MalformedJws("bad")),
+            JwtError::InvalidClaims("missing sub".to_string()),
+            JwtError::Expired,
+            JwtError::UntrustedIssuer("https://evil.example".to_string()),
+            JwtError::InvalidAudience {
+                found: "wrong".to_string(),
+                expected: DEFAULT_AUDIENCE,
+            },
+            JwtError::InvalidTyp("weird+jwt".to_string()),
+            JwtError::RemoteJwksFetch("timeout".to_string()),
+        ];
+        assert!(jwt_errs[0].source().is_some());
+        for err in &jwt_errs[1..] {
+            assert!(err.source().is_none());
+        }
+        for err in &jwt_errs {
+            assert!(!err.to_string().is_empty());
+        }
+
+        let auth_missing = AuthError::MissingCredentials;
+        assert_eq!(auth_missing.status_code(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            auth_missing.error_response().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let auth_invalid = AuthError::InvalidCredentials("bad token".to_string());
+        assert_eq!(auth_invalid.status_code(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            auth_invalid.error_response().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let auth_revoked = AuthError::DeprovisionedAccount("leaver".to_string());
+        assert_eq!(auth_revoked.status_code(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            auth_revoked.error_response().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(auth_revoked.to_string(), "leaver");
+    }
+
+    #[test]
+    fn test_decide_flip_policy_all_branches() {
+        // Missing RBAC role
+        let mut no_role = make_principal();
+        no_role.roles = vec!["Guest".to_string()];
+        let eval = evaluate_flip_policy(&no_role, 1, false);
+        assert!(!eval.allowed);
+        assert!(!eval.allow_hardware_qpu);
+
+        // CAB high-stakes missing ticket
+        let exec = make_principal();
+        let cab_no_ticket = CabContext {
+            high_stakes_decision: true,
+            ..CabContext::default()
+        };
+        assert!(matches!(
+            decide_flip_policy(&exec, 1, false, &cab_no_ticket),
+            PolicyDecision::Deny {
+                policy_tier: "Denied (CAB Change Freeze)",
+                ..
+            }
+        ));
+
+        // Tail-risk freeze missing ticket
+        let cab_tail_risk = CabContext {
+            enforce_tail_risk: true,
+            consecutive_tails: 3,
+            ..CabContext::default()
+        };
+        assert!(matches!(
+            decide_flip_policy(&exec, 1, false, &cab_tail_risk),
+            PolicyDecision::Deny {
+                policy_tier: "Suspended (Unhedged Tail-Risk Freeze)",
+                ..
+            }
+        ));
+
+        // CAB missing countersigner
+        let cab_no_cs = CabContext {
+            high_stakes_decision: true,
+            cab_ticket_id: Some("CHG-1".to_string()),
+            ..CabContext::default()
+        };
+        assert!(matches!(
+            decide_flip_policy(&exec, 1, false, &cab_no_cs),
+            PolicyDecision::Deny {
+                policy_tier: "Denied (CAB Two-Person Integrity)",
+                ..
+            }
+        ));
+
+        // CAB self-countersign (username & email)
+        for self_cs in ["ceo", "CEO@jordanlenchitz.com"] {
+            let cab_self = CabContext {
+                high_stakes_decision: true,
+                cab_ticket_id: Some("CHG-1".to_string()),
+                cab_countersigner: Some(self_cs.to_string()),
+                ..CabContext::default()
+            };
+            assert!(matches!(
+                decide_flip_policy(&exec, 1, false, &cab_self),
+                PolicyDecision::Deny {
+                    policy_tier: "Denied (Two-Person Integrity Violation)",
+                    ..
+                }
+            ));
+        }
+
+        // Batch quota exceeded
+        assert!(matches!(
+            decide_flip_policy(&exec, 500, false, &CabContext::default()),
+            PolicyDecision::Deny {
+                policy_tier: "Denied (ABAC Quota)",
+                ..
+            }
+        ));
+
+        // Hardware QPU gate denials: missing entitlement, cost center, MFA, b2b org_id
+        let mut no_qpu = make_principal();
+        no_qpu.qpu_entitled = false;
+        assert!(matches!(
+            decide_flip_policy(&no_qpu, 1, true, &CabContext::default()),
+            PolicyDecision::Deny {
+                policy_tier: "Denied (ABAC Hardware QPU Gate)",
+                ..
+            }
+        ));
+        // Without require_hardware_qpu it falls back to SimulatorOnly
+        let sim_eval = evaluate_flip_policy(&no_qpu, 1, false);
+        assert!(sim_eval.allowed);
+        assert!(!sim_eval.allow_hardware_qpu);
+
+        let mut no_cc = make_principal();
+        no_cc.cost_center = "UNASSIGNED".to_string();
+        assert!(matches!(
+            decide_flip_policy(&no_cc, 1, true, &CabContext::default()),
+            PolicyDecision::Deny { .. }
+        ));
+
+        let mut no_mfa = make_principal();
+        no_mfa.amr = vec!["pwd".to_string()];
+        assert!(matches!(
+            decide_flip_policy(&no_mfa, 5, true, &CabContext::default()),
+            PolicyDecision::Deny { .. }
+        ));
+
+        let mut b2b_no_org = make_principal();
+        b2b_no_org.roles = vec!["CIAM-B2B-Partner".to_string()];
+        b2b_no_org.org_id = None;
+        assert!(matches!(
+            decide_flip_policy(&b2b_no_org, 1, true, &CabContext::default()),
+            PolicyDecision::Deny { .. }
+        ));
+
+        // Allowed HardwareQpu
+        let ok_eval = evaluate_flip_policy(&exec, 1, true);
+        assert!(ok_eval.allowed);
+        assert!(ok_eval.allow_hardware_qpu);
+        assert!(ok_eval.policy_tier.contains("CC-1001-EXEC"));
+    }
+
+    #[test]
+    fn test_jwt_claims_and_header_validation_errors() {
+        assert!(matches!(
+            validate_oidc_claims(b"not-json"),
+            Err(JwtError::InvalidClaims(_))
+        ));
+
+        let mut expired = make_valid_claims();
+        expired.exp = 1;
+        assert!(matches!(
+            validate_oidc_claims(&serde_json::to_vec(&expired).unwrap()),
+            Err(JwtError::Expired)
+        ));
+
+        let mut bad_iss = make_valid_claims();
+        bad_iss.iss = "https://untrusted.example".to_string();
+        assert!(matches!(
+            validate_oidc_claims(&serde_json::to_vec(&bad_iss).unwrap()),
+            Err(JwtError::UntrustedIssuer(_))
+        ));
+
+        let mut bad_aud = make_valid_claims();
+        bad_aud.aud = "api://other".to_string();
+        assert!(matches!(
+            validate_oidc_claims(&serde_json::to_vec(&bad_aud).unwrap()),
+            Err(JwtError::InvalidAudience { .. })
+        ));
+
+        let valid_bytes = serde_json::to_vec(&make_valid_claims()).unwrap();
+        let receipt_hdr = crate::keys::JwsHeader {
+            alg: "EdDSA".to_string(),
+            typ: Some(JWT_TYP_FLIP_RECEIPT.to_string()),
+            kid: None,
+        };
+        assert!(matches!(
+            validate_jwt_header_and_claims(&receipt_hdr, &valid_bytes),
+            Err(JwtError::InvalidTyp(_))
+        ));
+
+        let at_hdr = crate::keys::JwsHeader {
+            alg: "EdDSA".to_string(),
+            typ: Some("at+jwt".to_string()),
+            kid: None,
+        };
+        assert!(validate_jwt_header_and_claims(&at_hdr, &valid_bytes).is_ok());
+
+        let tok = mint_jwt(&make_valid_claims());
+        assert!(verify_jwt(&tok).is_ok());
+        assert!(verify_jwt_with_jwks(&tok, KeyRing::global().jwks_ref()).is_ok());
+    }
+
+    #[actix_web::test]
+    async fn test_oidc_token_personas_discovery_and_jwks_endpoints() {
+        let app = actix_test::init_service(
+            App::new()
+                .service(issue_demo_oidc_token)
+                .service(openid_configuration)
+                .service(jwks_endpoint),
+        )
+        .await;
+
+        for persona in ["executive", "analyst", "b2b_partner", "scim_admin"] {
+            let req = actix_test::TestRequest::post()
+                .uri("/oauth2/token")
+                .set_json(serde_json::json!({ "persona": persona }))
+                .to_request();
+            let resp = actix_test::call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Invalid alg returns 400
+        let bad_alg_req = actix_test::TestRequest::post()
+            .uri("/oauth2/token")
+            .set_json(serde_json::json!({ "persona": "executive", "alg": "HS256" }))
+            .to_request();
+        let bad_alg_resp = actix_test::call_service(&app, bad_alg_req).await;
+        assert_eq!(bad_alg_resp.status(), StatusCode::BAD_REQUEST);
+
+        let disc_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/.well-known/openid-configuration")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(disc_resp.status(), StatusCode::OK);
+
+        let jwks_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/.well-known/jwks.json")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(jwks_resp.status(), StatusCode::OK);
+
+        // verify_jwt_async returns error for invalid token when remote JWKS URI is unset
+        assert!(verify_jwt_async("not.a.jwt").await.is_err());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_verify_jwt_never_panics(token in ".*") {
+            let _ = verify_jwt(&token);
+        }
+    }
+}

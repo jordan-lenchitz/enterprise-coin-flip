@@ -49,9 +49,12 @@ concurrency:
 
 env:
   DATABASE_URL: "postgresql://admin:password@localhost:5432/coinflip?sslmode=disable"
+  COVERAGE_MIN: "90"
   TRIVY_IMAGE: "ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
   HADOLINT_IMAGE: "ghcr.io/hadolint/hadolint:v2.12.0-alpine"
   VACUUM_IMAGE: "dshanley/vacuum@sha256:36547d5f56870940afddfb29122146c88e0308a338fd2d8bdb40602ff8ca922a"
+  ACTIONLINT_IMAGE: "rhysd/actionlint:1.7.7"
+  SHELLCHECK_IMAGE: "koalaman/shellcheck:v0.10.0"
   CI_IMAGE: "enterprise-coin-flip:ci"
 
 jobs:
@@ -60,7 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -68,7 +71,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Cargo Dependencies
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -95,19 +98,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
-      - name: Run cargo-deny (Licenses, Sources, Zero-OpenSSL Ban)
+      - name: Run cargo-deny (Advisories, Licenses, Sources, Zero-OpenSSL Ban)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check bans licenses sources
+          command: check advisories bans licenses sources
 
   static-gates:
     name: Dockerfile, OpenAPI & OpenTofu
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+
+      - name: Lint GitHub Actions Workflow (actionlint)
+        run: docker run --rm -v "${{ github.workspace }}:/repo:ro" -w /repo "${ACTIONLINT_IMAGE}"
+
+      - name: Lint CI Shell Scripts (ShellCheck)
+        run: docker run --rm -v "${{ github.workspace }}:/repo:ro" -w /repo "${SHELLCHECK_IMAGE}" scripts/ci/*.sh
 
       - name: Lint Dockerfile (Hadolint)
         run: docker run --rm -i "${HADOLINT_IMAGE}" hadolint - < Dockerfile
@@ -116,7 +125,7 @@ jobs:
         run: docker run --rm -v "${{ github.workspace }}:/spec:ro" "${VACUUM_IMAGE}" lint --fail-severity error /spec/openapi.yaml
 
       - name: Set up OpenTofu
-        uses: opentofu/setup-opentofu@v1
+        uses: opentofu/setup-opentofu@v2
 
       - name: Validate OpenTofu / Terraform
         working-directory: infra
@@ -144,13 +153,20 @@ jobs:
           - 5432:5432
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
 
       - name: Cache Cargo Dependencies
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -160,14 +176,36 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Run Workspace Unit & Integration Tests (incl. OpenAPI Drift & DB Idempotency)
-        run: cargo test --workspace --lib --bins --tests
+      - name: Run Workspace Tests & Enforce >= 90% Coverage Floor (incl. Proptest, OpenAPI Drift & DB Idempotency)
+        run: |
+          cargo llvm-cov --workspace --lib --bins --tests --lcov --output-path lcov.info
+          cargo llvm-cov report --summary-only --fail-under-lines "${COVERAGE_MIN}"
+
+      - name: Upload Coverage Report (LCOV)
+        if: always() && hashFiles('lcov.info') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          retention-days: 30
 
       - name: Run Doctests & Compile-Fail Proofs (Affine Qubit & SOC 2 Macro)
         run: cargo test --workspace --doc
 
       - name: Smoke-Test Benchmarks
         run: cargo test --bench perf -- --test
+
+      - name: Run Quick Criterion Benchmarks & Capture Report
+        run: |
+          set -o pipefail
+          cargo bench --bench perf -- --warm-up-time 1 --measurement-time 2 --sample-size 10 | tee bench.txt
+
+      - name: Upload Benchmark Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-results
+          path: bench.txt
+          retention-days: 30
 
   security-fs:
     name: Trivy FS Security Scan
@@ -177,7 +215,7 @@ jobs:
       security-events: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Run Trivy FS (SHA-256 Pinned)
         run: |
@@ -205,7 +243,7 @@ jobs:
 
       - name: Upload Trivy FS SARIF
         if: always() && hashFiles('trivy-fs.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         continue-on-error: true
         with:
           sarif_file: trivy-fs.sarif
@@ -220,13 +258,13 @@ jobs:
       security-events: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build Production Docker Image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           load: true
@@ -248,6 +286,28 @@ jobs:
             --exit-code 1 \
             "${CI_IMAGE}"
 
+      - name: Generate Trivy Image SARIF Report
+        if: always()
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            -v "${{ github.workspace }}:/out" \
+            "${TRIVY_IMAGE}" \
+            image \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --format sarif \
+            --output /out/trivy-image.sarif \
+            "${CI_IMAGE}" || true
+
+      - name: Upload Trivy Image SARIF
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        continue-on-error: true
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
       - name: Generate CycloneDX SBOM
         run: |
           docker run --rm \
@@ -260,7 +320,7 @@ jobs:
             "${CI_IMAGE}"
 
       - name: Upload CycloneDX SBOM Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sbom-cyclonedx
           path: sbom.cdx.json

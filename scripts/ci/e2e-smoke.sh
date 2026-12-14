@@ -130,6 +130,66 @@ assert data['ledger']['valid'] is True, data
 assert data['iam_audit_log']['valid'] is True, data
 "
 
+echo "==> Verifying unauthenticated /flip is rejected with 401"
+UNAUTH_STATUS="$(curl -sS -o /dev/null -w "%{http_code}" -X POST "${BASE_URL}/flip")"
+if [[ "${UNAUTH_STATUS}" != "401" ]]; then
+  echo "FAIL: expected 401 for unauthenticated /flip, got ${UNAUTH_STATUS}" >&2
+  exit 1
+fi
+
+echo "==> Verifying tampered JWS receipt is rejected at /verify-receipt"
+TAMPERED_STATUS="$(curl -sS -o /dev/null -w "%{http_code}" -X POST "${BASE_URL}/verify-receipt" \
+  -H "Content-Type: application/json" \
+  -d '{"receipt":"eyJhbGciOiJFZERTQSJ9.e30.AAAA","check_ledger":false}')"
+if [[ "${TAMPERED_STATUS}" != "400" ]]; then
+  echo "FAIL: expected 400 for tampered receipt, got ${TAMPERED_STATUS}" >&2
+  exit 1
+fi
+
+echo "==> Verifying RS256 token issuance & /flip/batch acceptance"
+RS256_TOKEN="$(curl -fsS -X POST "${BASE_URL}/oauth2/token" \
+  -H "Content-Type: application/json" \
+  -d '{"persona":"executive","alg":"RS256"}' | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+assert data['alg'] == 'RS256', data
+print(data['access_token'])
+")"
+BATCH_STATUS="$(curl -sS -o /dev/null -w "%{http_code}" -X POST "${BASE_URL}/flip/batch" \
+  -H "Authorization: Bearer ${RS256_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"count":3}')"
+if [[ "${BATCH_STATUS}" != "202" ]]; then
+  echo "FAIL: expected 202 for /flip/batch, got ${BATCH_STATUS}" >&2
+  exit 1
+fi
+
+echo "==> Verifying SCIM 2.0 CRUD lifecycle & /governance/access-review"
+SCIM_TOKEN="${SCIM_BEARER_TOKEN:-okta-scim-secret-token-2026}"
+SCIM_USER_ID="$(curl -fsS -X POST "${BASE_URL}/scim/v2/Users" \
+  -H "Authorization: Bearer ${SCIM_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"userName":"e2e.scim.user","active":true}' | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+assert data['id'], data
+print(data['id'])
+")"
+curl -fsS "${BASE_URL}/scim/v2/Users/${SCIM_USER_ID}" \
+  -H "Authorization: Bearer ${SCIM_TOKEN}" >/dev/null
+curl -fsS -X PATCH "${BASE_URL}/scim/v2/Users/${SCIM_USER_ID}" \
+  -H "Authorization: Bearer ${SCIM_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"department","value":"E2E QA"}]}' >/dev/null
+DEL_STATUS="$(curl -sS -o /dev/null -w "%{http_code}" -X DELETE "${BASE_URL}/scim/v2/Users/${SCIM_USER_ID}" \
+  -H "Authorization: Bearer ${SCIM_TOKEN}")"
+if [[ "${DEL_STATUS}" != "204" ]]; then
+  echo "FAIL: expected 204 for SCIM DELETE, got ${DEL_STATUS}" >&2
+  exit 1
+fi
+curl -fsS "${BASE_URL}/governance/access-review" \
+  -H "Authorization: Bearer ${SCIM_TOKEN}" >/dev/null
+
 echo "==> Verifying Prometheus /metrics telemetry counters"
 METRICS_BODY="$(curl -fsS "${BASE_URL}/metrics")"
 echo "${METRICS_BODY}" | grep -q "flip_requests_total"

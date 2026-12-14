@@ -1,4 +1,4 @@
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::sync::{OnceLock, mpsc};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::FmtSpan;
@@ -54,15 +54,18 @@ fn non_blocking_stdout() -> NonBlockingStdout {
             std::thread::Builder::new()
                 .name("telemetry-stdout".to_string())
                 .spawn(move || {
-                    let stdout = io::stdout();
-                    let mut writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
+                    let mut batch = Vec::with_capacity(64 * 1024);
                     while let Ok(chunk) = rx.recv() {
-                        let _ = writer.write_all(&chunk);
-                        // Drain bursts before flushing to coalesce stdout syscalls.
+                        batch.clear();
+                        batch.extend_from_slice(&chunk);
+                        // Drain bursts before flushing to coalesce stdout syscalls
+                        // without holding stdout.lock() while waiting on the channel.
                         while let Ok(more) = rx.try_recv() {
-                            let _ = writer.write_all(&more);
+                            batch.extend_from_slice(&more);
                         }
-                        let _ = writer.flush();
+                        let mut out = io::stdout().lock();
+                        let _ = out.write_all(&batch);
+                        let _ = out.flush();
                     }
                 })
                 .expect("failed to spawn telemetry writer thread");
@@ -92,4 +95,42 @@ pub fn init_telemetry() {
         .try_init();
 
     tracing::info!("Enterprise telemetry pipeline initialized successfully");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_channel_writer_flush_and_drop() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        let mk = NonBlockingStdout { sender: tx };
+
+        {
+            let mut w = mk.make_writer();
+            assert_eq!(w.write(b"hello ").unwrap(), 6);
+            assert_eq!(w.write(b"quantum").unwrap(), 7);
+            w.flush().unwrap();
+            // Flushing an empty buffer should be a no-op
+            w.flush().unwrap();
+            assert_eq!(w.write(b"tail").unwrap(), 4);
+            // Drop triggers final flush
+        }
+
+        let first = rx.recv().unwrap();
+        let second = rx.recv().unwrap();
+        assert_eq!(first, b"hello quantum");
+        assert_eq!(second, b"tail");
+    }
+
+    #[test]
+    fn test_init_telemetry_and_non_blocking_stdout() {
+        init_telemetry();
+        // Calling a second time must be idempotent (try_init ignores AlreadyInit)
+        init_telemetry();
+        let mk = non_blocking_stdout();
+        let mut w = mk.make_writer();
+        assert_eq!(w.write(b"").unwrap(), 0);
+        w.flush().unwrap();
+    }
 }

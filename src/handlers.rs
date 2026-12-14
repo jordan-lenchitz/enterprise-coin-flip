@@ -102,9 +102,26 @@ pub async fn run_quantum_flip_with_policy(allow_hardware_qpu: bool) -> (u8, Stri
     (bit, env.to_string())
 }
 
+const IONQ_JOBS_URL: &str = "https://api.ionq.co/v1/jobs";
+
 async fn run_quantum_flip_inner(
     allow_hardware_qpu: bool,
     ionq_key: Option<&str>,
+) -> (u8, &'static str) {
+    run_quantum_flip_with_endpoint(
+        allow_hardware_qpu,
+        ionq_key,
+        IONQ_JOBS_URL,
+        Duration::from_secs(2),
+    )
+    .await
+}
+
+async fn run_quantum_flip_with_endpoint(
+    allow_hardware_qpu: bool,
+    ionq_key: Option<&str>,
+    jobs_url: &str,
+    poll_interval: Duration,
 ) -> (u8, &'static str) {
     if !allow_hardware_qpu {
         info!("ABAC policy restricted principal to local simulator tier ($0.00 cost-control).");
@@ -137,7 +154,7 @@ async fn run_quantum_flip_inner(
     });
 
     if let Ok(resp) = client
-        .post("https://api.ionq.co/v1/jobs")
+        .post(jobs_url)
         .header("Authorization", &auth_header)
         .json(&payload)
         .send()
@@ -149,10 +166,10 @@ async fn run_quantum_flip_inner(
                     "Job created! ID: {}. Physical atoms are now being manipulated...",
                     id
                 );
-                let poll_url = format!("https://api.ionq.co/v1/jobs/{}", id);
+                let poll_url = format!("{}/{}", jobs_url, id);
 
                 for _ in 0..60 {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(poll_interval).await;
 
                     if let Ok(poll_resp) = client
                         .get(&poll_url)
@@ -792,6 +809,152 @@ pub async fn readyz(pool: web::Data<sqlx::PgPool>) -> impl Responder {
                 "status": "not_ready",
                 "database": "timeout"
             }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{App, http::StatusCode, test};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_ionq(responses: Vec<&'static str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for body in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{}/v1/jobs", addr)
+    }
+
+    #[actix_web::test]
+    async fn test_app_config_ui_metrics_and_policy_helpers() {
+        let sim_cfg = AppConfig::simulator_only();
+        assert!(!sim_cfg.has_ionq_key());
+
+        let qpu_cfg = AppConfig {
+            ionq_api_key: Some("test-key".to_string()),
+        };
+        assert!(qpu_cfg.has_ionq_key());
+
+        let html_qpu = render_ui_html(true);
+        assert!(html_qpu.contains("IONQ_API_KEY ACTIVE"));
+        let html_sim = render_ui_html(false);
+        assert!(html_sim.contains("SIMULATOR ACTIVE"));
+
+        let (b1, env1) = run_quantum_flip().await;
+        assert!(b1 <= 1);
+        assert_eq!(env1, ENV_SIMULATOR);
+
+        let (b2, env2) = run_quantum_flip_with_policy(false).await;
+        assert!(b2 <= 1);
+        assert_eq!(env2, ENV_SIMULATOR);
+
+        let (b3, env3) = run_quantum_flip_with_config(false, &qpu_cfg).await;
+        assert!(b3 <= 1);
+        assert_eq!(env3, ENV_SIMULATOR);
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(qpu_cfg))
+                .service(get_ui)
+                .service(get_metrics),
+        )
+        .await;
+
+        let ui_resp =
+            test::call_service(&app, test::TestRequest::get().uri("/").to_request()).await;
+        assert_eq!(ui_resp.status(), StatusCode::OK);
+
+        let metrics_resp =
+            test::call_service(&app, test::TestRequest::get().uri("/metrics").to_request()).await;
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+    }
+
+    #[actix_web::test]
+    async fn test_ionq_http_completion_failure_and_fallback_paths() {
+        let fast = Duration::from_millis(1);
+
+        // Completed with histogram "1" -> bit 1
+        let url1 = spawn_mock_ionq(vec![
+            r#"{"id":"job-1"}"#,
+            r#"{"status":"completed","data":{"histogram":{"1":1.0}}}"#,
+        ])
+        .await;
+        let (bit, env) = run_quantum_flip_with_endpoint(true, Some("k"), &url1, fast).await;
+        assert_eq!(bit, 1);
+        assert_eq!(env, ENV_IONQ_QPU);
+
+        // Completed with histogram "0" -> bit 0
+        let url0 = spawn_mock_ionq(vec![
+            r#"{"id":"job-0"}"#,
+            r#"{"status":"completed","data":{"histogram":{"0":1.0}}}"#,
+        ])
+        .await;
+        let (bit, env) = run_quantum_flip_with_endpoint(true, Some("k"), &url0, fast).await;
+        assert_eq!(bit, 0);
+        assert_eq!(env, ENV_IONQ_QPU);
+
+        // Failed job -> fallback
+        let url_fail = spawn_mock_ionq(vec![r#"{"id":"job-f"}"#, r#"{"status":"failed"}"#]).await;
+        let (_, env) = run_quantum_flip_with_endpoint(true, Some("k"), &url_fail, fast).await;
+        assert_eq!(env, ENV_TIMEOUT_FALLBACK);
+
+        // Invalid job creation response (missing id) -> fallback
+        let url_no_id = spawn_mock_ionq(vec![r#"{"error":"quota"}"#]).await;
+        let (_, env) = run_quantum_flip_with_endpoint(true, Some("k"), &url_no_id, fast).await;
+        assert_eq!(env, ENV_TIMEOUT_FALLBACK);
+
+        // Unreachable endpoint -> fallback
+        let (_, env) =
+            run_quantum_flip_with_endpoint(true, Some("k"), "http://127.0.0.1:1/v1/jobs", fast)
+                .await;
+        assert_eq!(env, ENV_TIMEOUT_FALLBACK);
+    }
+
+    #[actix_web::test]
+    async fn test_readyz_unreachable_db_and_batch_validation() {
+        let dead_pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgresql://admin:password@127.0.0.1:1/coinflip?sslmode=disable")
+            .unwrap();
+
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(dead_pool))
+                .service(readyz)
+                .service(flip_coin_batch),
+        )
+        .await;
+
+        let ready_resp =
+            test::call_service(&app, test::TestRequest::get().uri("/readyz").to_request()).await;
+        assert_eq!(ready_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        for invalid_count in [0usize, 1001usize] {
+            let batch_resp = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri("/flip/batch")
+                    .set_json(serde_json::json!({ "count": invalid_count }))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(batch_resp.status(), StatusCode::BAD_REQUEST);
         }
     }
 }

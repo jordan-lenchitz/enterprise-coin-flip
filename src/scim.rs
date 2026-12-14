@@ -108,6 +108,7 @@ fn scim_bearer_token() -> &'static str {
 
 /// Validates that the caller has SCIM provisioning or Governance Admin privileges,
 /// or presents the configured `SCIM_BEARER_TOKEN`.
+#[allow(clippy::result_large_err)]
 async fn authorize_scim_or_governance(
     req: &HttpRequest,
     pool: &sqlx::PgPool,
@@ -948,4 +949,310 @@ pub async fn dispute_superposition(
         "refund_approved_usd": 0.0,
         "resolution": "The Change Advisory Board reviewed the Hilbert-space trajectory under Copenhagen interpretation guidelines. Wave-function collapse is irreversible and the $12.42 hardware fee remains non-refundable."
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iam::{DEFAULT_AUDIENCE, DEFAULT_LOCAL_ISSUER, OidcClaims, mint_jwt};
+    use actix_web::{App, http::StatusCode, test as actix_test};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    async fn test_pool() -> sqlx::PgPool {
+        let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgresql://admin:password@localhost:5432/coinflip?sslmode=disable".to_string()
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&database_url)
+            .await
+            .expect("Postgres required for SCIM tests");
+        crate::init_db(&pool).await.expect("init_db failed");
+        pool
+    }
+
+    #[actix_web::test]
+    async fn test_scim_auth_errors_404s_patch_variants_and_governance_edges() {
+        let pool = test_pool().await;
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool))
+                .service(list_scim_users)
+                .service(get_scim_user)
+                .service(create_scim_user)
+                .service(patch_scim_user)
+                .service(delete_scim_user)
+                .service(get_access_review)
+                .service(certify_access)
+                .service(dispute_superposition),
+        )
+        .await;
+
+        let scim_auth = format!("Bearer {}", scim_bearer_token());
+
+        // 1. Unauthorized (401) across endpoints
+        for (method, uri) in [
+            ("GET", "/scim/v2/Users"),
+            ("GET", "/scim/v2/Users/1"),
+            ("DELETE", "/scim/v2/Users/1"),
+            ("GET", "/governance/access-review"),
+        ] {
+            let req = match method {
+                "DELETE" => actix_test::TestRequest::delete().uri(uri).to_request(),
+                _ => actix_test::TestRequest::get().uri(uri).to_request(),
+            };
+            let resp = actix_test::call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // 2. Forbidden (403) when OIDC caller lacks SCIM/Governance role
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let analyst_jwt = mint_jwt(&OidcClaims {
+            sub: "analyst.no.scim".to_string(),
+            iss: DEFAULT_LOCAL_ISSUER.to_string(),
+            aud: DEFAULT_AUDIENCE.to_string(),
+            exp: now + 3600,
+            iat: now,
+            email: Some("analyst@jordanlenchitz.com".to_string()),
+            groups: vec!["Quantum-Analysts".to_string()],
+            scp: vec!["flip:execute".to_string()],
+            amr: vec!["pwd".to_string()],
+            department: Some("Actuarial".to_string()),
+            cost_center: Some("CC-200".to_string()),
+            org_id: None,
+            qpu_entitled: Some(false),
+            max_batch_shots: Some(50),
+        });
+        let forbidden_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/scim/v2/Users")
+                .insert_header(("Authorization", format!("Bearer {analyst_jwt}")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. List with SCIM filter + 404 on missing user IDs
+        let list_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/scim/v2/Users?filter=userName%20eq%20%22ceo%22&startIndex=1&count=10")
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+
+        let get_404 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri("/scim/v2/Users/999999")
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(get_404.status(), StatusCode::NOT_FOUND);
+
+        let patch_404 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::patch()
+                .uri("/scim/v2/Users/999999")
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .set_json(serde_json::json!({
+                    "schemas": [SCIM_PATCH_SCHEMA],
+                    "Operations": []
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(patch_404.status(), StatusCode::NOT_FOUND);
+
+        let del_404 = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::delete()
+                .uri("/scim/v2/Users/999999")
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(del_404.status(), StatusCode::NOT_FOUND);
+
+        // 4. Create user -> GET -> PATCH (path-based & root-object) -> DELETE
+        let create_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/scim/v2/Users")
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .set_json(serde_json::json!({
+                    "schemas": [SCIM_USER_SCHEMA],
+                    "userName": "scim.unit.tester",
+                    "active": true
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: serde_json::Value = actix_test::read_body_json(create_resp).await;
+        let uid = created["id"].as_str().unwrap().to_string();
+
+        let get_ok = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri(&format!("/scim/v2/Users/{uid}"))
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(get_ok.status(), StatusCode::OK);
+
+        // Path-based PATCH operations
+        let patch_paths = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::patch()
+                .uri(&format!("/scim/v2/Users/{uid}"))
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .set_json(serde_json::json!({
+                    "schemas": [SCIM_PATCH_SCHEMA],
+                    "Operations": [
+                        { "op": "replace", "path": "department", "value": "Quantum Ops" },
+                        { "op": "replace", "path": "costCenter", "value": "CC-9000" },
+                        { "op": "replace", "path": "roles", "value": "Quantum-Analysts,Quantum-Executives" },
+                        { "op": "replace", "path": "qpuEntitled", "value": true },
+                        { "op": "replace", "path": "maxBatchShots", "value": 250 }
+                    ]
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(patch_paths.status(), StatusCode::OK);
+
+        // Root-object PATCH (Okta style) including active=false leaver transition
+        let patch_root = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::patch()
+                .uri(&format!("/scim/v2/Users/{uid}"))
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .set_json(serde_json::json!({
+                    "schemas": [SCIM_PATCH_SCHEMA],
+                    "Operations": [
+                        {
+                            "op": "replace",
+                            "value": {
+                                "active": false,
+                                "department": "Alumni",
+                                "costCenter": "CC-0000",
+                                "qpuEntitled": false,
+                                "maxBatchShots": 0,
+                                "roles": ["Revoked"]
+                            }
+                        }
+                    ]
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(patch_root.status(), StatusCode::OK);
+
+        // Soft DELETE -> 204
+        let del_ok = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::delete()
+                .uri(&format!("/scim/v2/Users/{uid}"))
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(del_ok.status(), StatusCode::NO_CONTENT);
+
+        // 5. Governance certify invalid decision (400) & APPROVE (200)
+        let bad_cert = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/governance/certify")
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .set_json(serde_json::json!({
+                    "account_id": 1,
+                    "decision": "MAYBE",
+                    "justification": "unsure"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(bad_cert.status(), StatusCode::BAD_REQUEST);
+
+        let approve_cert = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/governance/certify")
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .set_json(serde_json::json!({
+                    "account_id": 1,
+                    "decision": "APPROVE",
+                    "justification": "quarterly review"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(approve_cert.status(), StatusCode::OK);
+
+        // 6. Governance dispute-flip: empty ticket (400), SCIM bearer fallback (200), unauthorized (401)
+        let bad_dispute = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/governance/dispute-flip")
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .set_json(serde_json::json!({
+                    "contested_outcome": "TAILS",
+                    "grounds": "decoherence",
+                    "cab_ticket": "",
+                    "countersigner": "vp.risk"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(bad_dispute.status(), StatusCode::BAD_REQUEST);
+
+        let ok_dispute = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/governance/dispute-flip")
+                .insert_header(("Authorization", scim_auth.as_str()))
+                .set_json(serde_json::json!({
+                    "ledger_id": 1,
+                    "contested_outcome": "TAILS",
+                    "grounds": "decoherence",
+                    "cab_ticket": "CHG-42",
+                    "countersigner": "vp.risk"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(ok_dispute.status(), StatusCode::OK);
+
+        let unauth_dispute = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/governance/dispute-flip")
+                .set_json(serde_json::json!({
+                    "contested_outcome": "TAILS",
+                    "grounds": "decoherence",
+                    "cab_ticket": "CHG-42",
+                    "countersigner": "vp.risk"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(unauth_dispute.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_scim_patch_deserialization_never_panics(raw in ".*") {
+            let _ = serde_json::from_str::<ScimPatchRequest>(&raw);
+        }
+    }
 }

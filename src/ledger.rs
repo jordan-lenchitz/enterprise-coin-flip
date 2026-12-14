@@ -367,6 +367,7 @@ trait HashChainedRow {
     fn recompute_hash(&self, stored_prev: &str) -> String;
 }
 
+#[derive(Clone)]
 struct LedgerChainRow {
     id: i32,
     account_id: Option<i32>,
@@ -681,5 +682,135 @@ mod tests {
             commit_hash,
             hex::encode(Sha256::digest(&expected_commit_canonical))
         );
+    }
+
+    #[test]
+    fn test_format_cost_canonical_and_large_sha256_writer() {
+        use std::io::Write as _;
+
+        assert_eq!(format_cost_canonical(12.42), "12.4200");
+        assert_eq!(format_cost_canonical(0.0), "0.0000");
+
+        let large_payload = vec![b'x'; 1024];
+        let mut writer = Sha256Writer::new();
+        writer.write_all(&large_payload[..300]).unwrap();
+        // Overflow internal 512-byte buffer via medium write
+        writer.write_all(&large_payload[300..600]).unwrap();
+        // Bypass internal buffer via >512-byte write
+        writer.write_all(&large_payload).unwrap();
+        writer.flush().unwrap();
+        let streamed = writer.finish_hex();
+
+        let mut expected_bytes = Vec::new();
+        expected_bytes.extend_from_slice(&large_payload[..600]);
+        expected_bytes.extend_from_slice(&large_payload);
+        assert_eq!(streamed, hex::encode(Sha256::digest(&expected_bytes)));
+    }
+
+    #[test]
+    fn test_verify_chain_rows_valid_legacy_and_tamper_modes() {
+        let h1 = compute_ledger_entry_hash(GENESIS_HASH, Some(1), "sim", "0.0000", "HEADS", None);
+        let h2 = compute_ledger_entry_hash(&h1, Some(1), "sim", "0.0000", "TAILS", Some("n1"));
+
+        let rows = vec![
+            // Legacy unhashed row
+            LedgerChainRow {
+                id: 1,
+                account_id: Some(1),
+                environment: "sim".to_string(),
+                cost_canonical: "0.0000".to_string(),
+                result: "HEADS".to_string(),
+                prev_hash: None,
+                entry_hash: None,
+                client_nonce: None,
+            },
+            // Valid row 1
+            LedgerChainRow {
+                id: 2,
+                account_id: Some(1),
+                environment: "sim".to_string(),
+                cost_canonical: "0.0000".to_string(),
+                result: "HEADS".to_string(),
+                prev_hash: Some(GENESIS_HASH.to_string()),
+                entry_hash: Some(h1.clone()),
+                client_nonce: None,
+            },
+            // Valid row 2
+            LedgerChainRow {
+                id: 3,
+                account_id: Some(1),
+                environment: "sim".to_string(),
+                cost_canonical: "0.0000".to_string(),
+                result: "TAILS".to_string(),
+                prev_hash: Some(h1),
+                entry_hash: Some(h2.clone()),
+                client_nonce: Some("n1".to_string()),
+            },
+        ];
+        let summary = verify_chain_rows(&rows);
+        assert!(summary.valid);
+        assert_eq!(summary.verified_rows, 2);
+        assert_eq!(summary.legacy_unhashed_rows, 1);
+        assert_eq!(summary.head_hash, h2);
+
+        // Tampered payload only
+        let mut tampered_payload = rows;
+        tampered_payload[2].result = "HEADS".to_string();
+        let s1 = verify_chain_rows(&tampered_payload);
+        assert!(!s1.valid);
+        assert_eq!(
+            s1.tampered_entries[0].reason,
+            LedgerChainRow::REASON_TAMPERED_PAYLOAD
+        );
+
+        // Broken prev_hash link only (recomputed hash matches bad prev_hash)
+        let bad_prev = "f".repeat(64);
+        let h_broken =
+            compute_ledger_entry_hash(&bad_prev, Some(1), "sim", "0.0000", "TAILS", None);
+        let broken_link_rows = vec![LedgerChainRow {
+            id: 10,
+            account_id: Some(1),
+            environment: "sim".to_string(),
+            cost_canonical: "0.0000".to_string(),
+            result: "TAILS".to_string(),
+            prev_hash: Some(bad_prev),
+            entry_hash: Some(h_broken),
+            client_nonce: None,
+        }];
+        let s2 = verify_chain_rows(&broken_link_rows);
+        assert!(!s2.valid);
+        assert_eq!(
+            s2.tampered_entries[0].reason,
+            LedgerChainRow::REASON_BROKEN_LINK
+        );
+
+        // Both broken link and tampered payload on AuditChainRow
+        let audit_bad = vec![AuditChainRow {
+            id: 1,
+            account_id: Some(1),
+            actor: "ceo".to_string(),
+            event_type: "TEST".to_string(),
+            lifecycle_stage: "AUTHZ".to_string(),
+            details: "tampered".to_string(),
+            prev_hash: Some("bad-prev".to_string()),
+            entry_hash: Some("bad-hash".to_string()),
+        }];
+        let s3 = verify_chain_rows(&audit_bad);
+        assert!(!s3.valid);
+        assert_eq!(s3.tampered_entries[0].reason, AuditChainRow::REASON_BOTH);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_commitment_hash_sensitive_to_outcome(
+            entry_hash in "[0-9a-f]{64}",
+            nonce in "[a-zA-Z0-9_-]{1,32}",
+        ) {
+            let h = compute_commitment_hash(&entry_hash, &nonce, "HEADS");
+            let t = compute_commitment_hash(&entry_hash, &nonce, "TAILS");
+            proptest::prop_assert_eq!(h.len(), 64);
+            proptest::prop_assert_eq!(t.len(), 64);
+            proptest::prop_assert_ne!(h, t);
+        }
     }
 }

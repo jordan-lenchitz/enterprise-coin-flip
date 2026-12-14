@@ -783,4 +783,219 @@ mod tests {
 
         assert_eq!(ring.jwks_ref().keys.len(), 2);
     }
+
+    #[test]
+    fn test_key_error_display_and_signing_alg_parsing() {
+        assert_eq!(SigningAlg::parse("EdDSA").unwrap(), SigningAlg::EdDsa);
+        assert_eq!(SigningAlg::parse("ed25519").unwrap(), SigningAlg::EdDsa);
+        assert_eq!(SigningAlg::parse("RS256").unwrap(), SigningAlg::Rs256);
+        assert_eq!(SigningAlg::parse("rs256").unwrap(), SigningAlg::Rs256);
+        assert_eq!(SigningAlg::EdDsa.to_string(), "EdDSA");
+        assert_eq!(SigningAlg::Rs256.to_string(), "RS256");
+        assert!(SigningAlg::parse("HS256").is_err());
+        assert!(SigningAlg::parse("none").is_err());
+        assert_eq!(normalize_pem_env("a\\nb\\nc"), "a\nb\nc");
+
+        let errors = [
+            KeyError::UnsupportedAlgorithm("HS256".to_string()),
+            KeyError::MalformedJws("bad"),
+            KeyError::UnexpectedTyp {
+                found: Some("foo".to_string()),
+                expected: "JWT".to_string(),
+            },
+            KeyError::UnknownKeyId("kid-1".to_string()),
+            KeyError::AlgorithmConfusion {
+                header_alg: SigningAlg::EdDsa,
+                kid: "kid-rsa".to_string(),
+                key_alg: "RS256".to_string(),
+            },
+            KeyError::NoMatchingJwk(SigningAlg::EdDsa),
+            KeyError::KeyTypeMismatch,
+            KeyError::InvalidJwk("bad jwk".to_string()),
+            KeyError::InvalidSignature(SigningAlg::Rs256),
+            KeyError::Serialization("ser".to_string()),
+        ];
+        for err in errors {
+            assert!(!err.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_public_key_from_jwk_and_jws_edge_cases() {
+        let ring = KeyRing::global();
+
+        // Invalid JWK variants
+        let bad_jwks = [
+            Jwk {
+                kty: "oct".to_string(),
+                key_use: "sig".to_string(),
+                alg: "HS256".to_string(),
+                kid: "k1".to_string(),
+                crv: None,
+                x: None,
+                n: None,
+                e: None,
+            },
+            Jwk {
+                kty: "OKP".to_string(),
+                key_use: "sig".to_string(),
+                alg: "EdDSA".to_string(),
+                kid: "k2".to_string(),
+                crv: Some("Ed448".to_string()),
+                x: None,
+                n: None,
+                e: None,
+            },
+            Jwk {
+                kty: "OKP".to_string(),
+                key_use: "sig".to_string(),
+                alg: "EdDSA".to_string(),
+                kid: "k3".to_string(),
+                crv: Some("Ed25519".to_string()),
+                x: None,
+                n: None,
+                e: None,
+            },
+            Jwk {
+                kty: "OKP".to_string(),
+                key_use: "sig".to_string(),
+                alg: "EdDSA".to_string(),
+                kid: "k4".to_string(),
+                crv: Some("Ed25519".to_string()),
+                x: Some("!!!not-base64!!!".to_string()),
+                n: None,
+                e: None,
+            },
+            Jwk {
+                kty: "OKP".to_string(),
+                key_use: "sig".to_string(),
+                alg: "EdDSA".to_string(),
+                kid: "k5".to_string(),
+                crv: Some("Ed25519".to_string()),
+                x: Some(URL_SAFE_NO_PAD.encode([1u8; 16])),
+                n: None,
+                e: None,
+            },
+            Jwk {
+                kty: "RSA".to_string(),
+                key_use: "sig".to_string(),
+                alg: "RS256".to_string(),
+                kid: "k6".to_string(),
+                crv: None,
+                x: None,
+                n: None,
+                e: None,
+            },
+            Jwk {
+                kty: "RSA".to_string(),
+                key_use: "sig".to_string(),
+                alg: "RS256".to_string(),
+                kid: "k7".to_string(),
+                crv: None,
+                x: None,
+                n: Some("AQAB".to_string()),
+                e: None,
+            },
+            Jwk {
+                kty: "RSA".to_string(),
+                key_use: "sig".to_string(),
+                alg: "RS256".to_string(),
+                kid: "k8".to_string(),
+                crv: None,
+                x: None,
+                n: Some("!!!".to_string()),
+                e: Some("AQAB".to_string()),
+            },
+            Jwk {
+                kty: "RSA".to_string(),
+                key_use: "sig".to_string(),
+                alg: "RS256".to_string(),
+                kid: "k9".to_string(),
+                crv: None,
+                x: None,
+                n: Some("AQAB".to_string()),
+                e: Some("!!!".to_string()),
+            },
+        ];
+        for jwk in &bad_jwks {
+            assert!(matches!(
+                public_key_from_jwk(jwk),
+                Err(KeyError::InvalidJwk(_))
+            ));
+        }
+
+        // Malformed segments & headers
+        assert!(matches!(
+            split_jws_segments("only-one"),
+            Err(KeyError::MalformedJws(_))
+        ));
+        assert!(matches!(
+            split_jws_segments("a..c"),
+            Err(KeyError::MalformedJws(_))
+        ));
+        assert!(matches!(
+            split_jws_segments("a.b.c.d"),
+            Err(KeyError::MalformedJws(_))
+        ));
+
+        // Heap header path (> 340 chars) with invalid JSON
+        let long_b64 = URL_SAFE_NO_PAD.encode(vec![b'a'; 300]);
+        assert!(long_b64.len() > 340);
+        assert!(matches!(
+            parse_and_validate_header(&long_b64, None),
+            Err(KeyError::MalformedJws(_))
+        ));
+
+        // Unsupported alg in header
+        let hs256_hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        assert!(matches!(
+            parse_and_validate_header(&hs256_hdr, None),
+            Err(KeyError::UnsupportedAlgorithm(_))
+        ));
+
+        // Unknown kid & empty JWKS no-matching-JWK
+        let valid_ed = ring
+            .sign_jws(SigningAlg::EdDsa, JWT_TYP_ACCESS_TOKEN, b"{}")
+            .unwrap();
+        let empty_jwks = JwkSet { keys: vec![] };
+        assert!(matches!(
+            verify_jws_with_jwks(&valid_ed, &empty_jwks, None),
+            Err(KeyError::UnknownKeyId(_))
+        ));
+
+        let no_kid_hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+        let no_kid_tok = format!("{no_kid_hdr}.e30.AAAA");
+        assert!(matches!(
+            verify_jws_with_jwks(&no_kid_tok, &empty_jwks, None),
+            Err(KeyError::NoMatchingJwk(SigningAlg::EdDsa))
+        ));
+
+        // Oversized Ed25519 signature (>88 chars) & oversized RSA signature (>344 chars)
+        let oversized_sig = "A".repeat(400);
+        let parts: Vec<&str> = valid_ed.split('.').collect();
+        let bad_ed = format!("{}.{}.{}", parts[0], parts[1], oversized_sig);
+        assert!(matches!(
+            ring.verify_jws(&bad_ed, None),
+            Err(KeyError::InvalidSignature(SigningAlg::EdDsa))
+        ));
+
+        let valid_rsa = ring
+            .sign_jws(SigningAlg::Rs256, JWT_TYP_ACCESS_TOKEN, b"{}")
+            .unwrap();
+        let rparts: Vec<&str> = valid_rsa.split('.').collect();
+        let bad_rsa = format!("{}.{}.{}", rparts[0], rparts[1], oversized_sig);
+        assert!(matches!(
+            ring.verify_jws(&bad_rsa, None),
+            Err(KeyError::InvalidSignature(SigningAlg::Rs256))
+        ));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_jws_verification_never_panics_on_arbitrary_input(token in ".*") {
+            let ring = KeyRing::global();
+            let _ = ring.verify_jws(&token, None);
+            let _ = verify_jws_with_jwks(&token, ring.jwks_ref(), Some(JWT_TYP_ACCESS_TOKEN));
+        }
+    }
 }

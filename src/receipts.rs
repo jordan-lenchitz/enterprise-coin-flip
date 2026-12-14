@@ -356,3 +356,97 @@ pub async fn verify_receipt_endpoint(
         "claims": claims
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::GENESIS_HASH;
+
+    #[test]
+    fn test_receipt_error_display_and_source() {
+        let key_err = ReceiptError::from(KeyError::MalformedJws("bad"));
+        assert!(key_err.source().is_some());
+        assert!(!key_err.to_string().is_empty());
+
+        let ser_err = ReceiptError::Serialization("boom".to_string());
+        assert!(ser_err.source().is_none());
+        assert!(ser_err.to_string().contains("boom"));
+
+        let mal_err = ReceiptError::MalformedPayload("bad json".to_string());
+        assert!(mal_err.source().is_none());
+        assert!(mal_err.to_string().contains("bad json"));
+
+        let cm_err = ReceiptError::CommitmentMismatch;
+        assert!(cm_err.source().is_none());
+        assert!(cm_err.to_string().contains("commitment_hash"));
+    }
+
+    #[test]
+    fn test_issue_and_verify_receipt_eddsa_rs256_and_commitment_mismatch() {
+        let entry_hash = "a".repeat(64);
+        for alg in [SigningAlg::EdDsa, SigningAlg::Rs256] {
+            let r = issue_flip_receipt(
+                alg,
+                7,
+                "ceo",
+                "HEADS",
+                1,
+                "Pure-Rust Fallback State Vector Simulator",
+                "0.0000",
+                "executive-tier",
+                GENESIS_HASH,
+                &entry_hash,
+                Some("nonce-xyz"),
+            )
+            .unwrap();
+            let (hdr, claims) = verify_flip_receipt_signature(&r.token).unwrap();
+            assert_eq!(hdr.alg, alg.as_str());
+            assert_eq!(claims.ledger_id, 7);
+            assert_eq!(claims.client_nonce.as_deref(), Some("nonce-xyz"));
+        }
+
+        // Receipt with mismatched commitment_hash must be rejected
+        let bad_claims = FlipReceiptClaims {
+            iss: DEFAULT_LOCAL_ISSUER.to_string(),
+            iat: 1_700_000_000,
+            ledger_id: 9,
+            principal: "ceo".to_string(),
+            result: "HEADS".to_string(),
+            quantum_bit: 1,
+            environment: "sim".to_string(),
+            cost_usd: "0.0000".to_string(),
+            policy_tier: "exec".to_string(),
+            prev_hash: GENESIS_HASH.to_string(),
+            entry_hash,
+            client_nonce: Some("nonce-1".to_string()),
+            commitment_hash: Some("0".repeat(64)),
+        };
+        let bad_tok = KeyRing::global()
+            .sign_jws(
+                SigningAlg::EdDsa,
+                JWT_TYP_FLIP_RECEIPT,
+                &serde_json::to_vec(&bad_claims).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            verify_flip_receipt_signature(&bad_tok),
+            Err(ReceiptError::CommitmentMismatch)
+        ));
+
+        // Signed with valid receipt typ but non-JSON payload
+        let malformed_tok = KeyRing::global()
+            .sign_jws(SigningAlg::EdDsa, JWT_TYP_FLIP_RECEIPT, b"not-json")
+            .unwrap();
+        assert!(matches!(
+            verify_flip_receipt_signature(&malformed_tok),
+            Err(ReceiptError::MalformedPayload(_))
+        ));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_verify_flip_receipt_never_panics(input in ".*") {
+            let _ = verify_flip_receipt_signature(&input);
+        }
+    }
+}

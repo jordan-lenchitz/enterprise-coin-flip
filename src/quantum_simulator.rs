@@ -362,7 +362,50 @@ mod tests {
 
     #[test]
     fn test_complex_mag_sq() {
-        let c = Complex::new(3.0, 4.0);
-        assert_eq!(c.mag_sq(), 25.0);
+        let a = Complex::new(3.0, 4.0);
+        let b = Complex::new(1.0, -2.0);
+        assert_eq!(a.mag_sq(), 25.0);
+        assert_eq!(a + b, Complex::new(4.0, 2.0));
+        assert_eq!(a - b, Complex::new(2.0, 6.0));
+        assert_eq!(b * 2.0, Complex::new(2.0, -4.0));
+
+        assert_eq!(CoinOutcome::from_bit(0), CoinOutcome::Tails);
+        assert_eq!(CoinOutcome::from_bit(1), CoinOutcome::Heads);
+        assert_eq!(CoinOutcome::Tails.as_bit(), 0);
+        assert_eq!(CoinOutcome::Heads.as_bit(), 1);
+        assert_eq!(CoinOutcome::Heads.to_string(), "HEADS");
+        assert_eq!(CoinOutcome::Tails.to_string(), "TAILS");
+
+        let ground = Qubit::prepare();
+        assert_eq!(ground.amplitudes()[0], Complex::ONE);
+        assert_eq!(ground.amplitudes()[1], Complex::ZERO);
+
+        let mut qs = QuantumState::new_zero_state();
+        qs.apply_hadamard();
+        let bit = qs.measure();
+        assert!(bit == 0 || bit == 1);
+
+        let sim_outcome = simulate_coin_outcome();
+        assert!(matches!(
+            sim_outcome,
+            CoinOutcome::Heads | CoinOutcome::Tails
+        ));
+        let sim_bit = simulate_coin_flip();
+        assert!(sim_bit == 0 || sim_bit == 1);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_complex_mag_sq_non_negative(re in -1e6f64..1e6f64, im in -1e6f64..1e6f64) {
+            let c = Complex::new(re, im);
+            proptest::prop_assert!(c.mag_sq() >= 0.0);
+        }
+
+        #[test]
+        fn prop_simulate_coin_flips_length_and_binary(count in 0usize..64) {
+            let bits = simulate_coin_flips(count);
+            proptest::prop_assert_eq!(bits.len(), count);
+            proptest::prop_assert!(bits.iter().all(|&b| b == 0 || b == 1));
+        }
     }
 }
