@@ -12,7 +12,7 @@ pub mod scim;
 pub mod telemetry;
 
 pub async fn init_db(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(include_str!("../db/init.sql"))
+    sqlx::raw_sql(include_str!("db/init.sql"))
         .execute(pool)
         .await?;
     Ok(())

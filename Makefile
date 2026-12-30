@@ -1,4 +1,5 @@
 IAAC ?= $(shell command -v tofu 2>/dev/null || echo terraform)
+COMPOSE := docker compose -f infra/docker-compose.yml
 
 # Pinned CI tool images (shared between local `make ci` and GitHub Actions)
 COVERAGE_MIN ?= 90
@@ -17,16 +18,16 @@ SHELLCHECK_IMAGE := koalaman/shellcheck:v0.10.0
         ci-test ci-bench ci-docker-build ci-hardening ci-trivy-fs ci-trivy-image ci-e2e
 
 db-up:
-	docker compose up -d postgres
+	$(COMPOSE) up -d postgres
 
 db-down:
-	docker compose down
+	$(COMPOSE) down
 
 db-migrate:
-	docker compose exec postgres psql -U admin -d coinflip -f /docker-entrypoint-initdb.d/init.sql
+	$(COMPOSE) exec postgres psql -U admin -d coinflip -f /docker-entrypoint-initdb.d/init.sql
 
 run:
-	docker compose up --build
+	$(COMPOSE) up --build
 
 test:
 	cargo test --workspace
@@ -69,7 +70,7 @@ ci-pull:
 
 ci-hygiene:
 	docker run --rm -v "$(CURDIR):/repo:ro" -w /repo $(ACTIONLINT_IMAGE)
-	docker run --rm -v "$(CURDIR):/repo:ro" -w /repo $(SHELLCHECK_IMAGE) scripts/ci/*.sh
+	docker run --rm -v "$(CURDIR):/repo:ro" -w /repo $(SHELLCHECK_IMAGE) .github/scripts/*.sh
 
 ci-fmt:
 	cargo fmt --all -- --check
@@ -87,7 +88,7 @@ ci-hadolint:
 	docker run --rm -i $(HADOLINT_IMAGE) hadolint - < Dockerfile
 
 ci-openapi:
-	docker run --rm -v "$(CURDIR):/spec:ro" $(VACUUM_IMAGE) lint --fail-severity error /spec/openapi.yaml
+	docker run --rm -v "$(CURDIR):/spec:ro" $(VACUUM_IMAGE) lint --fail-severity error /spec/docs/openapi.yaml
 
 ci-infra:
 	docker run --rm -v "$(CURDIR)/infra:/infra" -w /infra $(OPENTOFU_IMAGE) fmt -check -recursive
@@ -118,7 +119,7 @@ ci-docker-build:
 	docker build -t $(CI_IMAGE) .
 
 ci-hardening:
-	./scripts/ci/hardening-check.sh $(CI_IMAGE)
+	./.github/scripts/hardening-check.sh $(CI_IMAGE)
 
 ci-trivy-fs:
 	docker run --rm -v "$(CURDIR):/repo:ro" $(TRIVY_IMAGE) fs \
@@ -145,7 +146,7 @@ ci-trivy-image:
 		$(CI_IMAGE)
 
 ci-e2e:
-	./scripts/ci/e2e-smoke.sh $(CI_IMAGE)
+	./.github/scripts/e2e-smoke.sh $(CI_IMAGE)
 
 ci: ci-hygiene ci-fmt ci-clippy ci-doc ci-deny ci-hadolint ci-openapi ci-infra ci-test ci-trivy-fs ci-docker-build ci-hardening ci-trivy-image ci-e2e
 	@echo "==> ALL LOCAL CI GATES PASSED (100%)"

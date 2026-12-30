@@ -8,7 +8,7 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ../src/db/init.sql:/docker-entrypoint-initdb.d/init.sql
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U admin -d coinflip"]
@@ -18,7 +18,7 @@ services:
 
   app:
     build:
-      context: .
+      context: ..
     environment:
       DATABASE_URL: postgresql://admin:password@postgres:5432/coinflip
     ports:

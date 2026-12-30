@@ -4,12 +4,12 @@ WORKDIR /app
 
 # Cache Cargo workspace dependency compilation separately from application source edits
 COPY Cargo.toml Cargo.lock ./
-COPY enterprise-macros ./enterprise-macros
-RUN mkdir -p src benches \
+COPY src/macros ./src/macros
+RUN mkdir -p src tests/benches \
     && echo "fn main() {}" > src/main.rs \
-    && echo "fn main() {}" > benches/perf.rs \
+    && echo "fn main() {}" > tests/benches/perf.rs \
     && cargo build --release \
-    && rm -rf src benches target/release/enterprise-coin-flip target/release/deps/enterprise_coin_flip*
+    && rm -rf src/main.rs tests target/release/enterprise-coin-flip target/release/deps/enterprise_coin_flip*
 
 COPY . .
 RUN cargo build --release

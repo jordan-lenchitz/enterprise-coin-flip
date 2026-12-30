@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "enterprise-macros"]
+members = [".", "src/macros"]
 resolver = "3"
 
 [workspace.lints.rust]
@@ -42,7 +42,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-actix-web = "0.7"
 prometheus = "0.13.3"
 inventory = "0.3"
-enterprise-macros = { path = "enterprise-macros" }
+enterprise-macros = { path = "src/macros" }
 
 [profile.release]
 lto = "thin"
@@ -54,4 +54,5 @@ proptest = "1"
 
 [[bench]]
 name = "perf"
+path = "tests/benches/perf.rs"
 harness = false

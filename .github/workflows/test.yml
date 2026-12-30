@@ -6,35 +6,27 @@ on:
     paths:
       - 'src/**'
       - 'tests/**'
-      - 'benches/**'
-      - 'db/**'
       - 'infra/**'
-      - 'scripts/**'
-      - 'enterprise-macros/**'
+      - 'docs/openapi.yaml'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'deny.toml'
-      - 'openapi.yaml'
       - 'Dockerfile'
       - 'Makefile'
-      - '.github/workflows/test.yml'
+      - '.github/**'
   pull_request:
     branches: [ main ]
     paths:
       - 'src/**'
       - 'tests/**'
-      - 'benches/**'
-      - 'db/**'
       - 'infra/**'
-      - 'scripts/**'
-      - 'enterprise-macros/**'
+      - 'docs/openapi.yaml'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'deny.toml'
-      - 'openapi.yaml'
       - 'Dockerfile'
       - 'Makefile'
-      - '.github/workflows/test.yml'
+      - '.github/**'
   schedule:
     # Weekly Monday 06:00 UTC scan to catch newly disclosed Rust/OS CVEs
     - cron: '0 6 * * 1'
@@ -116,13 +108,13 @@ jobs:
         run: docker run --rm -v "${{ github.workspace }}:/repo:ro" -w /repo "${ACTIONLINT_IMAGE}"
 
       - name: Lint CI Shell Scripts (ShellCheck)
-        run: docker run --rm -v "${{ github.workspace }}:/repo:ro" -w /repo "${SHELLCHECK_IMAGE}" scripts/ci/*.sh
+        run: docker run --rm -v "${{ github.workspace }}:/repo:ro" -w /repo "${SHELLCHECK_IMAGE}" .github/scripts/*.sh
 
       - name: Lint Dockerfile (Hadolint)
         run: docker run --rm -i "${HADOLINT_IMAGE}" hadolint - < Dockerfile
 
       - name: Lint OpenAPI 3.0 Spec (Vacuum)
-        run: docker run --rm -v "${{ github.workspace }}:/spec:ro" "${VACUUM_IMAGE}" lint --fail-severity error /spec/openapi.yaml
+        run: docker run --rm -v "${{ github.workspace }}:/spec:ro" "${VACUUM_IMAGE}" lint --fail-severity error /spec/docs/openapi.yaml
 
       - name: Set up OpenTofu
         uses: opentofu/setup-opentofu@v2
@@ -273,7 +265,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Verify Container Hardening (Zero-OpenSSL, UID 10001, Size Budget)
-        run: ./scripts/ci/hardening-check.sh "${CI_IMAGE}"
+        run: ./.github/scripts/hardening-check.sh "${CI_IMAGE}"
 
       - name: Run Trivy Container Image Scan (SHA-256 Pinned)
         run: |
@@ -327,7 +319,7 @@ jobs:
           retention-days: 30
 
       - name: Run Full-Stack Containerized E2E Smoke Test
-        run: ./scripts/ci/e2e-smoke.sh "${CI_IMAGE}"
+        run: ./.github/scripts/e2e-smoke.sh "${CI_IMAGE}"
 
   summary:
     name: Enterprise CI Scorecard

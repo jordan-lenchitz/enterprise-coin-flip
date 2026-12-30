@@ -8,10 +8,10 @@ use enterprise_coin_flip::init_db;
 use sqlx::postgres::PgPoolOptions;
 
 /// Verifies that every compile-time `#[enterprise_audited]` endpoint registered
-/// via `inventory` is also documented under `paths:` in `openapi.yaml`.
+/// via `inventory` is also documented under `paths:` in `docs/openapi.yaml`.
 #[test]
 fn test_audited_endpoints_documented_in_openapi() {
-    let openapi = include_str!("../openapi.yaml");
+    let openapi = include_str!("../docs/openapi.yaml");
     let mut documented_paths = BTreeSet::new();
     let mut in_paths = false;
 
@@ -54,7 +54,7 @@ fn test_audited_endpoints_documented_in_openapi() {
         );
         assert!(
             documented_paths.contains(endpoint.path),
-            "audited endpoint `{} {}` is missing from openapi.yaml (documented: {:?})",
+            "audited endpoint `{} {}` is missing from docs/openapi.yaml (documented: {:?})",
             endpoint.method,
             endpoint.path,
             documented_paths
@@ -62,7 +62,7 @@ fn test_audited_endpoints_documented_in_openapi() {
     }
 }
 
-/// Verifies that `db/init.sql` can be executed repeatedly without failing
+/// Verifies that `src/db/init.sql` can be executed repeatedly without failing
 /// (required for safe Cloud Run cold starts and container restarts).
 #[actix_web::test]
 async fn test_db_init_sql_is_idempotent() {
