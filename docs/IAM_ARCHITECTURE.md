@@ -2,7 +2,7 @@
 
 notes on how identity, provisioning, and access reviews work for the coin flip service.
 
-because each physical wave-function collapse on the IonQ Aria QPU costs $12.42, unauthenticated coin flipping is a financial liability. the service sits behind Okta Workforce (internal employees synced from Workday) and Auth0 (external B2B actuarial/reinsurance partners), with a local 35-round `sha257sum` basic auth fallback in case both identity providers are down and an executive still needs a 50/50 decision made.
+because each physical wave-function collapse on the IonQ Forte QPU costs $25.79, unauthenticated coin flipping is a financial liability. the service sits behind Okta Workforce (internal employees synced from Workday) and Auth0 (external B2B actuarial/reinsurance partners), with a local 35-round `sha257sum` basic auth fallback in case both identity providers are down and an executive still needs a 50/50 decision made.
 
 ```
 Workday HRIS                  External B2B Partners
@@ -45,7 +45,7 @@ for local testing without an Okta tenant, `POST /oauth2/token` mints an asymmetr
 
 1. **role check**: caller must hold `Quantum-Executives`, `Quantum-Analysts`, or `CIAM-B2B-Partner`.
 2. **batch quota**: `POST /flip/batch` checks `requested_shots <= max_batch_shots` (default 50 for analysts, 250 for b2b partners, 1000 for executives).
-3. **hardware qpu gate ($12.42)**: physical IonQ Aria execution requires:
+3. **hardware qpu gate ($25.79)**: physical IonQ Forte execution requires:
    - `qpu_entitled = true`
    - a non-empty `cost_center` (for chargeback to the appropriate department)
    - MFA in `amr` (`mfa`, `otp`, `hwk`, `webauthn`, or `push`) when `requested_shots > 1`
@@ -62,7 +62,7 @@ okta lifecycle management pushes workday changes to `/scim/v2/Users` using `SCIM
 
 - `POST /scim/v2/Users` (joiner): upserts the account in postgres with `external_id`, `department`, `cost_center`, `roles`, `qpu_entitled`, and `max_batch_shots`. logs `SCIM_JOINER_PROVISIONED`.
 - `PATCH /scim/v2/Users/{id}` (mover / leaver): updates roles, cost center, or batch limits in place on department transfers (`SCIM_MOVER_UPDATED`), or sets `active = false` on termination (`SCIM_LEAVER_DEPROVISIONED`).
-- `DELETE /scim/v2/Users/{id}` (leaver): soft-deletes the user (`active = false`, `qpu_entitled = false`, sets `deprovisioned_at`). rows in `ledger` are kept intact so finance can still reconcile prior $12.42 coin flips during SOC 2 audits.
+- `DELETE /scim/v2/Users/{id}` (leaver): soft-deletes the user (`active = false`, `qpu_entitled = false`, sets `deprovisioned_at`). rows in `ledger` are kept intact so finance can still reconcile prior $25.79 coin flips during SOC 2 audits.
 
 ## access reviews & superposition disputes (`/governance/*`)
 

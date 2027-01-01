@@ -1,7 +1,7 @@
 //! enterprise coin flip
 //!
 //! this microservice implements a secure high-throughput audited system for executing
-//! 1-bit quantum entropy collapse via the IonQ Aria physical quantum processing unit (QPU)
+//! 1-bit quantum entropy collapse via the IonQ Forte physical quantum processing unit (QPU)
 //! or falling back to a deterministic local pure-rust state vector simulator
 
 #![forbid(unsafe_code)]
@@ -257,7 +257,7 @@ mod tests {
             "Simulator-Only (ABAC Cost-Control Tier)"
         );
 
-        // 3. Analyst is denied when demanding physical $12.42 QPU (X-Require-Hardware-QPU: true)
+        // 3. Analyst is denied when demanding physical $25.79 QPU (X-Require-Hardware-QPU: true)
         let qpu_req = test::TestRequest::post()
             .uri("/flip")
             .insert_header((

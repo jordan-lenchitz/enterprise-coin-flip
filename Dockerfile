@@ -1,5 +1,5 @@
 # Build stage (pure-Rust crypto & rustls — no pkg-config or libssl-dev needed!)
-FROM rust:1.100-slim AS builder
+FROM rust:1.101-slim AS builder
 WORKDIR /app
 
 # Cache Cargo workspace dependency compilation separately from application source edits

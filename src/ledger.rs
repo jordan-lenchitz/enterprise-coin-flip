@@ -49,7 +49,7 @@ pub struct ChainVerificationSummary {
 /// ```
 /// use enterprise_coin_flip::ledger::format_cost_canonical;
 ///
-/// assert_eq!(format_cost_canonical(12.42), "12.4200");
+/// assert_eq!(format_cost_canonical(25.79), "25.7900");
 /// assert_eq!(format_cost_canonical(0.0), "0.0000");
 /// ```
 #[inline]
@@ -688,7 +688,7 @@ mod tests {
     fn test_format_cost_canonical_and_large_sha256_writer() {
         use std::io::Write as _;
 
-        assert_eq!(format_cost_canonical(12.42), "12.4200");
+        assert_eq!(format_cost_canonical(25.79), "25.7900");
         assert_eq!(format_cost_canonical(0.0), "0.0000");
 
         let large_payload = vec![b'x'; 1024];

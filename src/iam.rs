@@ -914,7 +914,7 @@ pub fn decide_flip_policy(
         };
     }
 
-    // 3. ABAC Hardware QPU ($12.42) Entitlement + Cost Center + Adaptive MFA Evaluation
+    // 3. ABAC Hardware QPU ($25.79) Entitlement + Cost Center + Adaptive MFA Evaluation
     let has_valid_cost_center = !principal.cost_center.trim().is_empty()
         && principal.cost_center != "UNASSIGNED"
         && principal.cost_center != "NONE";

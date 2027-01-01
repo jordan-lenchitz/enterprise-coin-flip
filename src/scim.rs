@@ -736,12 +736,12 @@ pub async fn get_access_review(req: HttpRequest, pool: web::Data<sqlx::PgPool>) 
         }
         if is_exec && is_scim_prov {
             bureaucratic_findings.push(
-                "FINDING [OIG-SOD-301]: Separation-of-Duties Conflict (Principal holds both SCIM-Provisioner and Quantum-Executives; can self-provision $12.42 QPU budget)".to_string(),
+                "FINDING [OIG-SOD-301]: Separation-of-Duties Conflict (Principal holds both SCIM-Provisioner and Quantum-Executives; can self-provision $25.79 QPU budget)".to_string(),
             );
         }
         if active && qpu_entitled && total_flips == 0 {
             bureaucratic_findings.push(
-                "FINDING [OIG-FIN-004]: Underutilized Cryogenic Allocation (Entitled to $12.42 physical Ytterbium-171 QPU with 0 wave functions collapsed this quarter)".to_string(),
+                "FINDING [OIG-FIN-004]: Underutilized Cryogenic Allocation (Entitled to $25.79 physical Ytterbium-171 QPU with 0 wave functions collapsed this quarter)".to_string(),
             );
         }
 
@@ -947,7 +947,7 @@ pub async fn dispute_superposition(
         "grounds": body.grounds,
         "ruling": "UPHELD_ORIGINAL_EIGENSTATE",
         "refund_approved_usd": 0.0,
-        "resolution": "The Change Advisory Board reviewed the Hilbert-space trajectory under Copenhagen interpretation guidelines. Wave-function collapse is irreversible and the $12.42 hardware fee remains non-refundable."
+        "resolution": "The Change Advisory Board reviewed the Hilbert-space trajectory under Copenhagen interpretation guidelines. Wave-function collapse is irreversible and the $25.79 hardware fee remains non-refundable."
     }))
 }
 

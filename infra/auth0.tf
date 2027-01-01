@@ -26,7 +26,7 @@ resource "auth0_resource_server_scopes" "quantum_api_scopes" {
   }
   scopes {
     name        = "qpu:hardware"
-    description = "Authorize physical $12.42 IonQ Aria QPU execution for B2B organization"
+    description = "Authorize physical $25.79 IonQ Forte QPU execution for B2B organization"
   }
 }
 

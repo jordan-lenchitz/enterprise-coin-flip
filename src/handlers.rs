@@ -18,8 +18,11 @@ use crate::quantum_simulator::{self, CoinOutcome};
 use crate::receipts::{self, FlipReceipt};
 
 const ENV_SIMULATOR: &str = "Pure-Rust Fallback State Vector Simulator";
-const ENV_IONQ_QPU: &str = "IonQ Aria Physical QPU ($12.42 Flat Fee)";
+const ENV_IONQ_QPU: &str = "IonQ Forte Physical QPU ($25.79 Flat Fee)";
 const ENV_TIMEOUT_FALLBACK: &str = "Timeout/Fallback Simulator";
+const IONQ_JOBS_URL: &str = "https://api.ionq.co/v0.4/jobs";
+const IONQ_QPU_BACKEND: &str = "qpu.forte-1";
+const IONQ_QPU_FLAT_FEE_USD: f64 = 25.79;
 
 pub static FLIP_REQUESTS: LazyLock<IntCounter> = LazyLock::new(|| {
     register_int_counter!("flip_requests_total", "Total number of coin flip requests").unwrap()
@@ -102,7 +105,140 @@ pub async fn run_quantum_flip_with_policy(allow_hardware_qpu: bool) -> (u8, Stri
     (bit, env.to_string())
 }
 
-const IONQ_JOBS_URL: &str = "https://api.ionq.co/v1/jobs";
+fn build_ionq_v04_job_payload(name: &str, shots: usize) -> serde_json::Value {
+    serde_json::json!({
+        "type": "ionq.circuit.v1",
+        "name": name,
+        "shots": shots,
+        "backend": IONQ_QPU_BACKEND,
+        "settings": {
+            "error_mitigation": {
+                "debiasing": false
+            }
+        },
+        "input": {
+            "qubits": 1,
+            "gateset": "qis",
+            "circuit": [
+                {"gate": "h", "target": 0}
+            ]
+        }
+    })
+}
+
+async fn execute_ionq_v04_job(
+    ionq_key: &str,
+    jobs_url: &str,
+    name: &str,
+    shots: usize,
+    poll_interval: Duration,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let client = http_client();
+    let auth_header = format!("apiKey {}", ionq_key);
+    let payload = build_ionq_v04_job_payload(name, shots);
+
+    let resp = match client
+        .post(jobs_url)
+        .header("Authorization", &auth_header)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            error!("IonQ v0.4 job creation returned HTTP {}", r.status());
+            return None;
+        }
+        Err(e) => {
+            error!("Failed to create IonQ job via HTTP: {}", e);
+            return None;
+        }
+    };
+
+    let json = match resp.json::<serde_json::Value>().await {
+        Ok(j) => j,
+        Err(e) => {
+            error!("Failed to decode IonQ job creation response: {}", e);
+            return None;
+        }
+    };
+
+    let Some(id) = json["id"].as_str() else {
+        error!("Invalid job creation response: {:?}", json);
+        return None;
+    };
+
+    info!(
+        "Job created on {}! ID: {}. Physical atoms are now being manipulated...",
+        IONQ_QPU_BACKEND, id
+    );
+    let poll_url = format!("{}/{}", jobs_url, id);
+
+    for _ in 0..60 {
+        tokio::time::sleep(poll_interval).await;
+
+        if let Ok(poll_resp) = client
+            .get(&poll_url)
+            .header("Authorization", &auth_header)
+            .send()
+            .await
+            && poll_resp.status().is_success()
+            && let Ok(poll_json) = poll_resp.json::<serde_json::Value>().await
+            && let Some(status) = poll_json["status"].as_str()
+        {
+            if status == "completed" {
+                let probs_url = format!("{}/{}/results/probabilities", jobs_url, id);
+                match client
+                    .get(&probs_url)
+                    .header("Authorization", &auth_header)
+                    .send()
+                    .await
+                {
+                    Ok(probs_resp) if probs_resp.status().is_success() => {
+                        match probs_resp.json::<serde_json::Value>().await {
+                            Ok(serde_json::Value::Object(probs))
+                                if probs.contains_key("0") || probs.contains_key("1") =>
+                            {
+                                return Some(probs);
+                            }
+                            Ok(other) => {
+                                error!(
+                                    "Invalid IonQ v0.4 probabilities payload for job {}: {:?}",
+                                    id, other
+                                );
+                            }
+                            Err(e) => {
+                                error!(
+                                    "Failed to parse IonQ v0.4 probabilities for job {}: {}",
+                                    id, e
+                                );
+                            }
+                        }
+                    }
+                    Ok(r) => {
+                        error!(
+                            "IonQ v0.4 probabilities endpoint returned HTTP {} for job {}",
+                            r.status(),
+                            id
+                        );
+                    }
+                    Err(e) => {
+                        error!(
+                            "Failed to fetch IonQ v0.4 probabilities for job {}: {}",
+                            id, e
+                        );
+                    }
+                }
+                return None;
+            } else if status == "failed" || status == "canceled" {
+                error!("IonQ job failed or was canceled: {:?}", poll_json);
+                return None;
+            }
+        }
+    }
+
+    None
+}
 
 async fn run_quantum_flip_inner(
     allow_hardware_qpu: bool,
@@ -136,76 +272,74 @@ async fn run_quantum_flip_with_endpoint(
         return (quantum_simulator::simulate_coin_flip(), ENV_SIMULATOR);
     }
 
-    info!("IONQ_API_KEY DETECTED. Connecting to physical IonQ ARIA (Capped $12.42)...");
+    info!(
+        "IONQ_API_KEY DETECTED. Connecting to physical IonQ Forte ({}, Capped ${:.2})...",
+        IONQ_QPU_BACKEND, IONQ_QPU_FLAT_FEE_USD
+    );
 
-    let client = http_client();
-    let auth_header = format!("apiKey {}", ionq_key);
-    let payload = serde_json::json!({
-        "target": "qpu.aria",
-        "shots": 1,
-        "name": "enterprise-flip",
-        "body": {
-            "qubits": 1,
-            "circuit": [
-                {"gate": "h", "targets": [0]},
-                {"gate": "measure", "targets": [0]}
-            ]
-        }
-    });
-
-    if let Ok(resp) = client
-        .post(jobs_url)
-        .header("Authorization", &auth_header)
-        .json(&payload)
-        .send()
-        .await
+    if let Some(probs) =
+        execute_ionq_v04_job(ionq_key, jobs_url, "enterprise-flip", 1, poll_interval).await
     {
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            if let Some(id) = json["id"].as_str() {
-                info!(
-                    "Job created! ID: {}. Physical atoms are now being manipulated...",
-                    id
-                );
-                let poll_url = format!("{}/{}", jobs_url, id);
-
-                for _ in 0..60 {
-                    tokio::time::sleep(poll_interval).await;
-
-                    if let Ok(poll_resp) = client
-                        .get(&poll_url)
-                        .header("Authorization", &auth_header)
-                        .send()
-                        .await
-                        && let Ok(poll_json) = poll_resp.json::<serde_json::Value>().await
-                        && let Some(status) = poll_json["status"].as_str()
-                    {
-                        if status == "completed" {
-                            if let Some(histogram) = poll_json["data"]["histogram"].as_object() {
-                                if histogram.contains_key("1") {
-                                    return (1, ENV_IONQ_QPU);
-                                } else {
-                                    return (0, ENV_IONQ_QPU);
-                                }
-                            }
-                            break;
-                        } else if status == "failed" || status == "canceled" {
-                            error!("IonQ job failed or was canceled: {:?}", poll_json);
-                            break;
-                        }
-                    }
-                }
-            } else {
-                error!("Invalid job creation response: {:?}", json);
-            }
-        }
-    } else {
-        error!("Failed to create IonQ job via HTTP");
+        let p1 = probs.get("1").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        return (u8::from(p1 >= 0.5), ENV_IONQ_QPU);
     }
 
     warn!("Polling timed out or failed. Falling back to local pure-Rust simulator.");
     SIMULATOR_RUNS.inc();
     (
         quantum_simulator::simulate_coin_flip(),
+        ENV_TIMEOUT_FALLBACK,
+    )
+}
+
+async fn run_quantum_batch_with_endpoint(
+    allow_hardware_qpu: bool,
+    ionq_key: Option<&str>,
+    count: usize,
+    jobs_url: &str,
+    poll_interval: Duration,
+) -> (Vec<u8>, &'static str) {
+    if !allow_hardware_qpu {
+        return (quantum_simulator::simulate_coin_flips(count), ENV_SIMULATOR);
+    }
+
+    let ionq_key = ionq_key.unwrap_or_default();
+    if ionq_key.is_empty() {
+        return (quantum_simulator::simulate_coin_flips(count), ENV_SIMULATOR);
+    }
+
+    info!(
+        "IONQ_API_KEY DETECTED. Submitting {}-shot batch to physical IonQ Forte ({}, Capped ${:.2})...",
+        count, IONQ_QPU_BACKEND, IONQ_QPU_FLAT_FEE_USD
+    );
+
+    if let Some(probs) = execute_ionq_v04_job(
+        ionq_key,
+        jobs_url,
+        "enterprise-flip-batch",
+        count,
+        poll_interval,
+    )
+    .await
+    {
+        let p1 = probs
+            .get("1")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let ones = ((p1 * count as f64).round() as usize).min(count);
+        let mut bits = Vec::with_capacity(count);
+        bits.resize(ones, 1u8);
+        bits.resize(count, 0u8);
+        use rand::seq::SliceRandom;
+        bits.shuffle(&mut rand::thread_rng());
+        return (bits, ENV_IONQ_QPU);
+    }
+
+    warn!("Batch QPU execution failed, falling back to pure-Rust simulator");
+    SIMULATOR_RUNS.inc();
+    (
+        quantum_simulator::simulate_coin_flips(count),
         ENV_TIMEOUT_FALLBACK,
     )
 }
@@ -242,7 +376,7 @@ fn render_ui_html(ionq_configured: bool) -> String {
         "#ffaa00"
     };
     let status_text = if ionq_configured {
-        "IONQ_API_KEY ACTIVE: PHYSICAL ARIA QPU TARGETED"
+        "IONQ_API_KEY ACTIVE: PHYSICAL FORTE QPU TARGETED"
     } else {
         "SIMULATOR ACTIVE: NO API KEY DETECTED (RUST STATE VECTOR)"
     };
@@ -276,8 +410,8 @@ fn render_ui_html(ionq_configured: bool) -> String {
     <div class="subtitle">B2B Hardware-Level Logic Termination (Rust Edition)</div>
     
     <div class="cost-box">
-        <div style="color: #fff; font-size: 1.2em;">GUARANTEED ARIA QPU FLAT FEE:</div>
-        <div class="cost">$12.42</div>
+        <div style="color: #fff; font-size: 1.2em;">GUARANTEED FORTE QPU FLAT FEE:</div>
+        <div class="cost">$25.79</div>
         <div style="color: #888;">(Per successful wave function collapse)</div>
     </div>
     <br>
@@ -292,7 +426,7 @@ fn render_ui_html(ionq_configured: bool) -> String {
             {{ t: 0, txt: "Authenticating SHA257SUM protocol...", c: "$0.00" }},
             {{ t: 1, txt: "Establishing Vertex AI Quantum Tunnel...", c: "$0.00" }},
             {{ t: 3, txt: "SUBMITTED: Task creation fee (GCP)", c: "$0.30" }},
-            {{ t: 5, txt: "HARDWARE LOCK: IonQ Aria Reserved", c: "$12.12" }},
+            {{ t: 5, txt: "HARDWARE LOCK: IonQ Forte Reserved", c: "$25.49" }},
             {{ t: 8, txt: "Cryogenic stabilization initiated...", c: "---" }},
             {{ t: 12, txt: "Pumping vacuum to 10^-10 Torr...", c: "---" }},
             {{ t: 16, txt: "Laser lattice alignment (355nm)...", c: "---" }},
@@ -521,7 +655,7 @@ pub async fn flip_coin(
     FLIP_SUCCESSES.with_label_values(&[environment]).inc();
 
     let flip_cost = if environment == ENV_IONQ_QPU {
-        12.42
+        IONQ_QPU_FLAT_FEE_USD
     } else {
         0.0
     };
@@ -567,7 +701,7 @@ pub async fn flip_coin(
         result: outcome.as_str().to_string(),
         quantum_bit: outcome.as_bit(),
         metadata: Metadata {
-            qubit_type: "IonQ Aria physical trapped-ion".to_string(),
+            qubit_type: "IonQ Forte physical trapped-ion".to_string(),
             gate: "Hadamard (H)".to_string(),
             environment: environment.to_string(),
             principal: Some(principal.username),
@@ -657,63 +791,16 @@ pub async fn flip_coin_batch(
             "Starting batch quantum flip worker for accountID={}, count={}, allow_hardware_qpu={}",
             account_id, count, allow_hardware_qpu
         );
-        let mut environment = ENV_SIMULATOR;
-        let mut results: Option<Vec<u8>> = None;
-
-        if !ionq_key.is_empty() && allow_hardware_qpu {
-            environment = ENV_IONQ_QPU;
-            let client = http_client();
-            let auth_header = format!("apiKey {}", ionq_key);
-            let payload = serde_json::json!({
-                "target": "qpu.aria",
-                "shots": count,
-                "name": "enterprise-flip-batch",
-                "body": {
-                    "qubits": 1,
-                    "circuit": [
-                        {"gate": "h", "targets": [0]},
-                        {"gate": "measure", "targets": [0]}
-                    ]
-                }
-            });
-
-            if let Ok(resp) = client
-                .post("https://api.ionq.co/v1/jobs")
-                .header("Authorization", &auth_header)
-                .json(&payload)
-                .send()
-                .await
-                && let Ok(json) = resp.json::<serde_json::Value>().await
-                && let Some(id) = json["id"].as_str()
-            {
-                let poll_url = format!("https://api.ionq.co/v1/jobs/{}", id);
-                for _ in 0..60 {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    if let Ok(poll_resp) = client
-                        .get(&poll_url)
-                        .header("Authorization", &auth_header)
-                        .send()
-                        .await
-                        && let Ok(poll_json) = poll_resp.json::<serde_json::Value>().await
-                        && let Some(status) = poll_json["status"].as_str()
-                    {
-                        if status == "completed" {
-                            results = Some(quantum_simulator::simulate_coin_flips(count));
-                            break;
-                        } else if status == "failed" || status == "canceled" {
-                            break;
-                        }
-                    }
-                }
-            }
-            if results.is_none() {
-                warn!("Batch QPU execution failed, falling back to pure-Rust simulator");
-            }
-        }
-
-        let results = results.unwrap_or_else(|| quantum_simulator::simulate_coin_flips(count));
-        let total_cost = if !ionq_key.is_empty() && allow_hardware_qpu {
-            12.42
+        let (results, environment) = run_quantum_batch_with_endpoint(
+            allow_hardware_qpu,
+            (!ionq_key.is_empty()).then_some(ionq_key.as_str()),
+            count,
+            IONQ_JOBS_URL,
+            Duration::from_secs(2),
+        )
+        .await;
+        let total_cost = if environment == ENV_IONQ_QPU {
+            IONQ_QPU_FLAT_FEE_USD
         } else {
             0.0
         };
@@ -820,25 +907,36 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    async fn spawn_mock_ionq(responses: Vec<&'static str>) -> String {
+    async fn spawn_mock_ionq(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_bg = std::sync::Arc::clone(&recorded);
         tokio::spawn(async move {
-            for body in responses {
+            for (status, body) in responses {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
                 let mut buf = [0u8; 4096];
-                let _ = socket.read(&mut buf).await;
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                recorded_bg
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let reason = if status == 200 { "OK" } else { "Error" };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    reason,
                     body.len(),
                     body
                 );
                 let _ = socket.write_all(resp.as_bytes()).await;
             }
         });
-        format!("http://{}/v1/jobs", addr)
+        (format!("http://{}/v0.4/jobs", addr), recorded)
     }
 
     #[actix_web::test]
@@ -852,7 +950,8 @@ mod tests {
         assert!(qpu_cfg.has_ionq_key());
 
         let html_qpu = render_ui_html(true);
-        assert!(html_qpu.contains("IONQ_API_KEY ACTIVE"));
+        assert!(html_qpu.contains("IONQ_API_KEY ACTIVE: PHYSICAL FORTE QPU TARGETED"));
+        assert!(html_qpu.contains("$25.79"));
         let html_sim = render_ui_html(false);
         assert!(html_sim.contains("SIMULATOR ACTIVE"));
 
@@ -889,41 +988,145 @@ mod tests {
     async fn test_ionq_http_completion_failure_and_fallback_paths() {
         let fast = Duration::from_millis(1);
 
-        // Completed with histogram "1" -> bit 1
-        let url1 = spawn_mock_ionq(vec![
-            r#"{"id":"job-1"}"#,
-            r#"{"status":"completed","data":{"histogram":{"1":1.0}}}"#,
+        // Completed with v0.4 sparse probabilities {"1": 1.0} -> bit 1
+        let (url1, reqs1) = spawn_mock_ionq(vec![
+            (200, r#"{"id":"job-1"}"#),
+            (200, r#"{"status":"completed"}"#),
+            (200, r#"{"1":1.0}"#),
         ])
         .await;
         let (bit, env) = run_quantum_flip_with_endpoint(true, Some("k"), &url1, fast).await;
         assert_eq!(bit, 1);
         assert_eq!(env, ENV_IONQ_QPU);
+        {
+            let recorded = reqs1.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            assert!(recorded[0].starts_with("POST /v0.4/jobs "));
+            let body_json: serde_json::Value =
+                serde_json::from_str(recorded[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(body_json["type"], "ionq.circuit.v1");
+            assert_eq!(body_json["backend"], "qpu.forte-1");
+            assert_eq!(body_json["shots"], 1);
+            assert_eq!(
+                body_json["settings"]["error_mitigation"]["debiasing"],
+                false
+            );
+            assert_eq!(body_json["input"]["qubits"], 1);
+            assert_eq!(body_json["input"]["gateset"], "qis");
+            assert_eq!(
+                body_json["input"]["circuit"],
+                serde_json::json!([{"gate": "h", "target": 0}])
+            );
+            assert!(recorded[1].starts_with("GET /v0.4/jobs/job-1 "));
+            assert!(recorded[2].starts_with("GET /v0.4/jobs/job-1/results/probabilities "));
+        }
 
-        // Completed with histogram "0" -> bit 0
-        let url0 = spawn_mock_ionq(vec![
-            r#"{"id":"job-0"}"#,
-            r#"{"status":"completed","data":{"histogram":{"0":1.0}}}"#,
+        // Completed with v0.4 sparse probabilities {"0": 1.0} -> bit 0
+        let (url0, _) = spawn_mock_ionq(vec![
+            (200, r#"{"id":"job-0"}"#),
+            (200, r#"{"status":"completed"}"#),
+            (200, r#"{"0":1.0}"#),
         ])
         .await;
         let (bit, env) = run_quantum_flip_with_endpoint(true, Some("k"), &url0, fast).await;
         assert_eq!(bit, 0);
         assert_eq!(env, ENV_IONQ_QPU);
 
+        // Probabilities endpoint returns HTTP 500 -> fallback
+        let (url_probs_err, _) = spawn_mock_ionq(vec![
+            (200, r#"{"id":"job-p"}"#),
+            (200, r#"{"status":"completed"}"#),
+            (500, r#"{"error":"results unavailable"}"#),
+        ])
+        .await;
+        let (_, env) = run_quantum_flip_with_endpoint(true, Some("k"), &url_probs_err, fast).await;
+        assert_eq!(env, ENV_TIMEOUT_FALLBACK);
+
+        // Probabilities endpoint returns empty/invalid JSON -> fallback
+        let (url_probs_empty, _) = spawn_mock_ionq(vec![
+            (200, r#"{"id":"job-pe"}"#),
+            (200, r#"{"status":"completed"}"#),
+            (200, r#"{}"#),
+        ])
+        .await;
+        let (_, env) =
+            run_quantum_flip_with_endpoint(true, Some("k"), &url_probs_empty, fast).await;
+        assert_eq!(env, ENV_TIMEOUT_FALLBACK);
+
+        // Job creation returns HTTP 401 -> fallback
+        let (url_401, _) = spawn_mock_ionq(vec![(401, r#"{"error":"unauthorized"}"#)]).await;
+        let (_, env) = run_quantum_flip_with_endpoint(true, Some("k"), &url_401, fast).await;
+        assert_eq!(env, ENV_TIMEOUT_FALLBACK);
+
         // Failed job -> fallback
-        let url_fail = spawn_mock_ionq(vec![r#"{"id":"job-f"}"#, r#"{"status":"failed"}"#]).await;
+        let (url_fail, _) = spawn_mock_ionq(vec![
+            (200, r#"{"id":"job-f"}"#),
+            (200, r#"{"status":"failed"}"#),
+        ])
+        .await;
         let (_, env) = run_quantum_flip_with_endpoint(true, Some("k"), &url_fail, fast).await;
         assert_eq!(env, ENV_TIMEOUT_FALLBACK);
 
         // Invalid job creation response (missing id) -> fallback
-        let url_no_id = spawn_mock_ionq(vec![r#"{"error":"quota"}"#]).await;
+        let (url_no_id, _) = spawn_mock_ionq(vec![(200, r#"{"error":"quota"}"#)]).await;
         let (_, env) = run_quantum_flip_with_endpoint(true, Some("k"), &url_no_id, fast).await;
         assert_eq!(env, ENV_TIMEOUT_FALLBACK);
 
         // Unreachable endpoint -> fallback
         let (_, env) =
-            run_quantum_flip_with_endpoint(true, Some("k"), "http://127.0.0.1:1/v1/jobs", fast)
+            run_quantum_flip_with_endpoint(true, Some("k"), "http://127.0.0.1:1/v0.4/jobs", fast)
                 .await;
         assert_eq!(env, ENV_TIMEOUT_FALLBACK);
+
+        // Batch v0.4 completion reconstructs exact QPU distribution
+        let (url_batch, batch_reqs) = spawn_mock_ionq(vec![
+            (200, r#"{"id":"job-b"}"#),
+            (200, r#"{"status":"completed"}"#),
+            (200, r#"{"0":0.3,"1":0.7}"#),
+        ])
+        .await;
+        let (bits, env) =
+            run_quantum_batch_with_endpoint(true, Some("k"), 10, &url_batch, fast).await;
+        assert_eq!(env, ENV_IONQ_QPU);
+        assert_eq!(bits.len(), 10);
+        assert_eq!(bits.iter().filter(|&&b| b == 1).count(), 7);
+        {
+            let recorded = batch_reqs.lock().unwrap();
+            let body_json: serde_json::Value =
+                serde_json::from_str(recorded[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(body_json["backend"], "qpu.forte-1");
+            assert_eq!(body_json["shots"], 10);
+            assert_eq!(body_json["name"], "enterprise-flip-batch");
+        }
+
+        // Batch simulator-only paths (policy denied / missing key)
+        let (bits_pol, env_pol) = run_quantum_batch_with_endpoint(
+            false,
+            Some("k"),
+            3,
+            "http://127.0.0.1:1/v0.4/jobs",
+            fast,
+        )
+        .await;
+        assert_eq!(env_pol, ENV_SIMULATOR);
+        assert_eq!(bits_pol.len(), 3);
+
+        let (bits_nokey, env_nokey) =
+            run_quantum_batch_with_endpoint(true, None, 3, "http://127.0.0.1:1/v0.4/jobs", fast)
+                .await;
+        assert_eq!(env_nokey, ENV_SIMULATOR);
+        assert_eq!(bits_nokey.len(), 3);
+
+        // Batch v0.4 failure -> fallback environment (does not charge QPU fee)
+        let (url_batch_fail, _) = spawn_mock_ionq(vec![
+            (200, r#"{"id":"job-bf"}"#),
+            (200, r#"{"status":"canceled"}"#),
+        ])
+        .await;
+        let (bits, env) =
+            run_quantum_batch_with_endpoint(true, Some("k"), 4, &url_batch_fail, fast).await;
+        assert_eq!(env, ENV_TIMEOUT_FALLBACK);
+        assert_eq!(bits.len(), 4);
     }
 
     #[actix_web::test]

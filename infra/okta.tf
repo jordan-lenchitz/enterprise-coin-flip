@@ -4,7 +4,7 @@
 
 resource "okta_group" "quantum_executives" {
   name        = "Quantum-Executives"
-  description = "Workforce executives authorized for $12.42 physical IonQ Aria QPU hardware and 1000-shot batches"
+  description = "Workforce executives authorized for $25.79 physical IonQ Forte QPU hardware and 1000-shot batches"
 }
 
 resource "okta_group" "quantum_analysts" {
@@ -129,7 +129,7 @@ resource "okta_auth_server_scope" "flip_batch" {
 resource "okta_auth_server_scope" "qpu_hardware" {
   auth_server_id   = okta_auth_server.quantum_authz.id
   name             = "qpu:hardware"
-  description      = "Target physical $12.42 IonQ Aria QPU hardware"
+  description      = "Target physical $25.79 IonQ Forte QPU hardware"
   consent          = "REQUIRED"
   metadata_publish = "ALL_CLIENTS"
 }

@@ -16,7 +16,7 @@ explicit_iter_loop = "warn"
 name = "enterprise-coin-flip"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "Unlicense"
 
 [lints]

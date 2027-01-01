@@ -378,13 +378,13 @@ components:
       properties:
         qubit_type:
           type: string
-          example: ionq aria physical trapped-ion
+          example: ionq forte physical trapped-ion
         gate:
           type: string
           example: hadamard (h)
         environment:
           type: string
-          example: ionq aria physical qpu ($12.42 flat fee)
+          example: ionq forte physical qpu ($25.79 flat fee)
     BatchRequest:
       type: object
       required:
